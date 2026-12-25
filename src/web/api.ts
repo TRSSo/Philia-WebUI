@@ -12,9 +12,11 @@ import type {
   SchemaBundleDto,
   SubPluginInfoDto,
   TopologyGraphDto,
+  TtyModeConfig,
   TtySegmentInput,
   TtySimulateEventInput,
   TtyStateDto,
+  TtyTargetOptionDto,
   WorkspaceBackupBundleDto,
 } from "../shared/types.js"
 
@@ -321,16 +323,27 @@ export const api = {
   getTtyState: async () =>
     (await requestJson<{ ok: true; tty: TtyStateDto }>("/api/v1/tty/state")).tty,
 
-  startTty: async () =>
+  getTtyTargets: async () =>
+    (await requestJson<{ ok: true; targets: TtyTargetOptionDto[] }>("/api/v1/tty/targets")).targets,
+
+  startTty: async (cfg?: TtyModeConfig) =>
     (
       await requestJson<{ ok: true; tty: TtyStateDto }>("/api/v1/tty/start", {
         method: "POST",
+        ...(cfg ? { body: JSON.stringify(cfg) } : {}),
       })
     ).tty,
 
   stopTty: async () =>
     (
       await requestJson<{ ok: true; tty: TtyStateDto }>("/api/v1/tty/stop", {
+        method: "POST",
+      })
+    ).tty,
+
+  clearTtyMessages: async () =>
+    (
+      await requestJson<{ ok: true; tty: TtyStateDto }>("/api/v1/tty/clear", {
         method: "POST",
       })
     ).tty,

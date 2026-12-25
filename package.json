@@ -14,13 +14,15 @@
     "./server": "./lib/server/index.js",
     "./shared": "./lib/shared/index.js",
     "./app.js": "./lib/app.js",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./app": "./lib/app.js"
   },
   "files": [
     "lib",
     "dist",
     "LICENSE",
-    "README.md"
+    "README.md",
+    "philia.yml"
   ],
   "scripts": {
     "lint": "biome check --write src test",
@@ -66,5 +68,10 @@
     "tailwindcss": "^4.3.5",
     "typescript": "^7.1.2",
     "vite": "^8.4.5"
+  },
+  "philia": {
+    "runtime": "typescript",
+    "type": "app",
+    "desc": "Philia 通用聊天应用框架 WebUI 可视化管理控制台"
   }
 }

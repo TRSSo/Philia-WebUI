@@ -122,15 +122,19 @@ export function PluginManagerView() {
   })
 
   const scaffoldMutation = useMutation({
-    mutationFn: () => api.scaffoldPlugin(newName.trim(), newRuntime),
-    onSuccess: list => {
+    mutationFn: async () => {
+      const createdName = newName.trim()
+      const list = await api.scaffoldPlugin(createdName, newRuntime)
+      return { list, createdName }
+    },
+    onSuccess: ({ list, createdName }) => {
       queryClient.setQueryData(["plugins"], list)
       queryClient.invalidateQueries({ queryKey: ["templates"] })
       setNewName("")
       pushToast({
         tone: "success",
         title: "已生成插件工程脚手架",
-        detail: `目录 plugin/${newName.trim()} 已就绪`,
+        detail: `目录 plugin/${createdName} 已就绪`,
       })
     },
     onError: err => {

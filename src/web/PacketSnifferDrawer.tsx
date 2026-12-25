@@ -14,14 +14,15 @@ export function PacketSnifferDrawer() {
   const [filterText, setFilterText] = useState("")
   const [dirFilter, setDirFilter] = useState<"all" | "rx" | "tx">("all")
   const [paused, setPaused] = useState(false)
+  const [includeHeartbeat, setIncludeHeartbeat] = useState(false)
   const [selectedPacket, setSelectedPacket] = useState<RpcPacketEventDto | null>(null)
 
   useEffect(() => {
     if (!projectKey) return
     setPaused(projectPacketStore.isPaused(projectKey))
     setSelectedPacket(null)
-    return realtimeWs.subscribePackets(projectKey, false)
-  }, [projectKey])
+    return realtimeWs.subscribePackets(projectKey, includeHeartbeat)
+  }, [projectKey, includeHeartbeat])
 
   const filtered = useMemo(() => {
     const kw = filterText.trim().toLowerCase()
@@ -64,6 +65,13 @@ export function PacketSnifferDrawer() {
           </div>
 
           <div className="flex items-center gap-1.5">
+            <Button
+              size="xs"
+              variant={includeHeartbeat ? "primary" : "outline"}
+              onClick={() => setIncludeHeartbeat(v => !v)}
+            >
+              {includeHeartbeat ? "含心跳" : "过滤心跳"}
+            </Button>
             <Button
               size="xs"
               variant={paused ? "warning" : "outline"}

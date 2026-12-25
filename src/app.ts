@@ -1,23 +1,83 @@
+import fss from "node:fs"
 import Path from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { startWebUiServer, type WebUiServerHandle } from "./server/index.js"
+import { normalizeConfigWithSchema, type PhiliaJsonSchema } from "./shared/schema.js"
 
 export interface WebUiPluginProjectConfig {
   id: string
   name: string
+  plugin?: string
   host?: string
   port?: number
   access_token?: string
+  allowed_origins?: string[]
+  session_ttl_hours?: number
+  logger?: { level?: string }
+  manager?: Record<string, unknown>
   philia?: Record<string, unknown>
 }
 
+function resolveWorkspaceRootFromCwd(cwd = process.cwd()): string {
+  if (process.env.PHILIA_WORKSPACE_ROOT) {
+    return Path.resolve(process.env.PHILIA_WORKSPACE_ROOT)
+  }
+  const parentName = Path.basename(Path.dirname(cwd)).toLowerCase()
+  const grandParentName = Path.basename(Path.resolve(cwd, "../.."))
+  if ((parentName === "app" || parentName === "impl") && grandParentName === "Project") {
+    return Path.resolve(cwd, "../../..")
+  }
+  const pkgRoot = Path.resolve(Path.dirname(fileURLToPath(import.meta.url)), "..")
+  const containerName = Path.basename(Path.dirname(pkgRoot))
+  if (containerName === "plugin" || containerName === "plugins") {
+    return Path.resolve(pkgRoot, "../..")
+  }
+  return Path.resolve(cwd)
+}
+
+async function tryImportHostWizard(workspaceRoot: string) {
+  const pkgRoot = Path.resolve(Path.dirname(fileURLToPath(import.meta.url)), "..")
+  const roots = [
+    workspaceRoot,
+    Path.resolve(pkgRoot, "../.."),
+    Path.resolve(pkgRoot, ".."),
+    process.cwd(),
+  ]
+  for (const r of roots) {
+    const tuiModPath = Path.join(r, "lib", "project", "schema", "tui.js")
+    if (fss.existsSync(tuiModPath)) {
+      try {
+        const mod = await import(pathToFileURL(tuiModPath).href)
+        if (typeof mod.renderCreateWizard === "function") {
+          return mod.renderCreateWizard as <T>(
+            schema: PhiliaJsonSchema,
+            opts?: { initialValues?: Record<string, unknown> },
+          ) => Promise<T>
+        }
+      } catch {}
+    }
+  }
+  return null
+}
+
 /**
- * 可选 Philia 插件发现入口（支持在 plugin/Philia-WebUI 下作为托管项目启动，更推荐直接运行 `node . webui`）
+ * Philia 托管插件入口（支持在 TUI 中创建配置文件并作为受管项目启动/停止，亦兼容 `node . webui`）
  */
 export class Project {
+  static requiresPhilia = false
   handle?: WebUiServerHandle
-  constructor(public config: WebUiPluginProjectConfig) {}
+  logger?: { info?: (...args: unknown[]) => void; warn?: (...args: unknown[]) => void }
+  manager?: {
+    notice?: {
+      set?: (item: Record<string, unknown>) => unknown
+    }
+  }
 
-  static getConfigSchema(name = "Philia-WebUI") {
+  constructor(public config: WebUiPluginProjectConfig) {
+    this.verifyConfig()
+  }
+
+  static getConfigSchema(name = "Philia-WebUI"): PhiliaJsonSchema {
     return {
       $schema: "https://json-schema.org/draft/2020-12/schema",
       type: "object",
@@ -26,12 +86,25 @@ export class Project {
       properties: {
         id: {
           type: "string",
-          "x-philia": { autoGenerate: "ulid", readonly: true, widget: "hidden", order: 1 },
+          minLength: 1,
+          "x-philia": {
+            title: "项目实例 ID",
+            autoGenerate: "ulid",
+            readonly: true,
+            widget: "hidden",
+            order: 1,
+          },
         },
         name: {
           type: "string",
+          minLength: 1,
           default: name,
-          "x-philia": { readonly: true, skipInWizard: true, order: 2 },
+          "x-philia": {
+            title: "插件名称",
+            readonly: true,
+            skipInWizard: true,
+            order: 2,
+          },
         },
         host: {
           type: "string",
@@ -57,28 +130,98 @@ export class Project {
             order: 11,
           },
         },
+        access_token: {
+          type: "string",
+          title: "访问密钥 (Access Token)",
+          description: "留空则首次启动时自动生成高强度随机密钥并写回配置文件",
+          "x-philia": {
+            title: "访问密钥 (可选，留空自动生成)",
+            prompt: "请输入自定义访问密钥 (直接回车自动生成):",
+            widget: "password",
+            secret: true,
+            omitIfEmpty: true,
+            order: 12,
+          },
+        },
       },
     }
   }
 
+  static async createConfig(
+    name = "Philia-WebUI",
+    opts?: { nonInteractive?: boolean },
+  ): Promise<WebUiPluginProjectConfig> {
+    const schema = Project.getConfigSchema(name)
+    if (!opts?.nonInteractive) {
+      const workspaceRoot = resolveWorkspaceRootFromCwd()
+      const renderCreateWizard = await tryImportHostWizard(workspaceRoot)
+      if (renderCreateWizard) {
+        const created = await renderCreateWizard<WebUiPluginProjectConfig>(schema, {
+          initialValues: { name },
+        })
+        return { ...created, plugin: name }
+      }
+    }
+    const normalized = normalizeConfigWithSchema(
+      schema,
+      { name },
+      { isCreate: true, applyDefaults: true },
+    ) as WebUiPluginProjectConfig
+    return { ...normalized, plugin: name }
+  }
+
   verifyConfig() {
-    if (this.config.port !== undefined && (this.config.port < 1 || this.config.port > 65535)) {
-      throw TypeError("WebUI 端口必须在 1-65535 之间")
+    if (!this.config || typeof this.config !== "object") {
+      throw TypeError("WebUI 项目配置无效")
+    }
+    if (
+      this.config.port !== undefined &&
+      (!Number.isInteger(this.config.port) || this.config.port < 0 || this.config.port > 65535)
+    ) {
+      throw TypeError("WebUI 端口必须在 0-65535 之间")
     }
   }
 
   async start() {
-    const workspaceRoot = Path.resolve(process.cwd(), "../../..")
+    if (this.handle) return
+    const cwd = process.cwd()
+    const workspaceRoot = resolveWorkspaceRootFromCwd(cwd)
+    const localCfgFile = Path.join(cwd, "config.yml")
+    const hasLocalCfg = fss.existsSync(localCfgFile)
+    const parentKind = Path.basename(Path.dirname(cwd)).toLowerCase()
+    const selfProjectKey =
+      hasLocalCfg && (parentKind === "app" || parentKind === "impl")
+        ? `${parentKind === "impl" ? "Impl" : "App"}/${Path.basename(cwd)}`
+        : undefined
+
     this.handle = await startWebUiServer({
       workspaceRoot,
       host: this.config.host,
       port: this.config.port,
       token: this.config.access_token,
+      configPath: hasLocalCfg ? localCfgFile : undefined,
+      selfProjectKey,
+    })
+
+    const logInfo = this.logger?.info ? this.logger.info.bind(this.logger) : console.log
+    logInfo(`[Philia-WebUI] 管理控制台已启动: ${this.handle.url}`)
+    logInfo(`[Philia-WebUI] 免密一次性登录链接: ${this.handle.loginUrl}`)
+
+    this.manager?.notice?.set?.({
+      id: "webui-login-url",
+      name: "WebUI 控制台访问地址",
+      desc: `控制台监听地址: ${this.handle.url}\n免密登录链接: ${this.handle.loginUrl}`,
+      input: false,
+      v: 2,
+      kind: "info",
+      priority: "low",
+      dismissible: true,
     })
   }
 
   async stop() {
-    await this.handle?.close()
+    const cur = this.handle
     this.handle = undefined
+    await cur?.close()
   }
 }

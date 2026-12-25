@@ -1,5 +1,5 @@
 import { useMutation } from "@tanstack/react-query"
-import { AlertTriangle, Bell, ExternalLink, QrCode, ShieldAlert, X } from "lucide-react"
+import { AlertTriangle, Bell, Copy, ExternalLink, QrCode, ShieldAlert, X } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
 import { renderSVG } from "uqr"
 import type { NoticeDto } from "../shared/types.js"
@@ -28,11 +28,31 @@ function NoticeInteractionCard({
       : {},
   )
 
+  const [nowMs, setNowMs] = useState(() => Date.now())
+
+  const noticeIdentity = `${notice.id}:${notice.revision ?? 0}`
   useEffect(() => {
+    if (!noticeIdentity) return
+    setTextInput("")
     if (notice.payload?.kind === "select") {
       setSelectVal(notice.payload.defaultValue ?? notice.payload.options[0]?.value ?? "")
+    } else if (notice.payload?.kind === "form") {
+      setFormVal(structuredClone((notice.payload.initialValues as Record<string, any>) ?? {}))
+    } else {
+      setFormVal({})
     }
-  }, [notice.payload])
+  }, [noticeIdentity, notice.payload])
+
+  useEffect(() => {
+    if (!notice.expiresAt) return
+    const timer = setInterval(() => setNowMs(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [notice.expiresAt])
+
+  const remainSec =
+    typeof notice.expiresAt === "number"
+      ? Math.max(0, Math.ceil((notice.expiresAt - nowMs) / 1000))
+      : null
 
   const qrSvg = useMemo(() => {
     if (notice.payload?.kind !== "qr" || !notice.payload.content) return null
@@ -115,10 +135,15 @@ function NoticeInteractionCard({
               dangerouslySetInnerHTML={{ __html: qrSvg }}
             />
           ) : null}
-          <div className="text-xs text-zinc-500 text-center">
-            {payload.statusText ?? "请使用对应客户端扫描二维码完成授权登录"}
+          <div className="text-xs text-zinc-500 text-center space-y-1">
+            <div>{payload.statusText ?? "请使用对应客户端扫描二维码完成授权登录"}</div>
+            {remainSec !== null && (
+              <div className={remainSec <= 15 ? "text-rose-500 font-medium" : "text-zinc-400"}>
+                {remainSec > 0 ? `二维码有效剩余 ${remainSec} 秒` : "二维码已过期，请刷新"}
+              </div>
+            )}
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap justify-center gap-2">
             <Button
               size="sm"
               variant="primary"
@@ -128,6 +153,21 @@ function NoticeInteractionCard({
               <QrCode className="w-3.5 h-3.5" />
               我已完成扫码
             </Button>
+            {payload.content && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  navigator.clipboard?.writeText(payload.content).then(
+                    () => pushToast({ tone: "success", title: "已复制二维码原始链接内容" }),
+                    () => pushToast({ tone: "error", title: "复制失败，请手动复制" }),
+                  )
+                }}
+              >
+                <Copy className="w-3.5 h-3.5" />
+                复制内容
+              </Button>
+            )}
             {payload.refreshable && (
               <Button
                 size="sm"
@@ -150,15 +190,21 @@ function NoticeInteractionCard({
               {payload.instructions ??
                 "请点击下方按钮在新标签页完成滑块验证，并将获取到的 ticket 粘贴到输入框提交："}
             </div>
-            <a
-              href={payload.url}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-indigo-500 hover:text-indigo-400 break-all"
-            >
-              <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-              打开验证页面 ({payload.url})
-            </a>
+            {/^https?:\/\//i.test(payload.url) ? (
+              <a
+                href={payload.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-indigo-500 hover:text-indigo-400 break-all"
+              >
+                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                打开验证页面 ({payload.url})
+              </a>
+            ) : (
+              <div className="text-xs text-rose-500 break-all">
+                已拦截非 HTTP(S) 验证链接: {payload.url}
+              </div>
+            )}
           </div>
           <Input
             placeholder={payload.ticketLabel ?? "在此粘贴验证 Ticket / 回调码..."}

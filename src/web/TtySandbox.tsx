@@ -1,19 +1,23 @@
-import { useMutation, useQuery } from "@tanstack/react-query"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   AtSign,
+  CornerUpLeft,
   Hand,
   ImagePlus,
+  Link2,
   MessageSquareCode,
   Paperclip,
   Play,
+  RefreshCw,
   RotateCcw,
   Send,
   Square,
+  Trash2,
   UserPlus,
   X,
 } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
-import type { TtySegmentInput, TtySimulateEventInput } from "../shared/types.js"
+import type { TtyModeConfig, TtySegmentInput, TtySimulateEventInput } from "../shared/types.js"
 import { api } from "./api.js"
 import { Badge, Button, Card, Input } from "./ui.js"
 import { useUiStore } from "./ui-store.js"
@@ -27,10 +31,18 @@ interface StagedAttachment {
 }
 
 export function TtySandbox() {
+  const queryClient = useQueryClient()
   const storeTty = useUiStore(s => s.tty)
   const setTty = useUiStore(s => s.setTty)
   const pushToast = useUiStore(s => s.pushToast)
 
+  // Connection mode & existing config attachment state
+  const [roleMode, setRoleMode] = useState<"Client" | "Server">("Client")
+  const [selectedTargetKey, setSelectedTargetKey] = useState<string>("")
+  const [transport, setTransport] = useState<"Socket" | "WebSocket">("Socket")
+  const [customEndpoint, setCustomEndpoint] = useState<string>("")
+
+  // Conversation context state
   const [scene, setScene] = useState<"group" | "user">("group")
   const [senderId, setSenderId] = useState("20001")
   const [senderName, setSenderName] = useState("测试开发者")
@@ -38,15 +50,22 @@ export function TtySandbox() {
   const [groupId, setGroupId] = useState("80001")
   const [groupName, setGroupName] = useState("Philia 插件测试群")
   const [mentionBot, setMentionBot] = useState(false)
+  const [replyTarget, setReplyTarget] = useState<{ id: string; summary: string } | null>(null)
   const [imageUrl, setImageUrl] = useState("")
   const [showImageInput, setShowImageInput] = useState(false)
   const [attachments, setAttachments] = useState<StagedAttachment[]>([])
   const [messageText, setMessageText] = useState("/help")
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const timelineEndRef = useRef<HTMLDivElement | null>(null)
 
   const ttyQuery = useQuery({
     queryKey: ["tty-state"],
     queryFn: () => api.getTtyState(),
+  })
+
+  const targetsQuery = useQuery({
+    queryKey: ["tty-targets"],
+    queryFn: () => api.getTtyTargets(),
   })
 
   useEffect(() => {
@@ -54,6 +73,47 @@ export function TtySandbox() {
   }, [ttyQuery.data, setTty])
 
   const tty = storeTty ?? ttyQuery.data
+  const targets = targetsQuery.data ?? []
+
+  // Auto-select first Server target when targets arrive and WebTTY is not running yet
+  useEffect(() => {
+    if (tty?.running) {
+      if (tty.role) setRoleMode(tty.role)
+      if (tty.transport) setTransport(tty.transport)
+      if (tty.targetKey) setSelectedTargetKey(tty.targetKey)
+      return
+    }
+    if (!selectedTargetKey && targets.length > 0) {
+      const firstServer = targets.find(t => t.rpcRole === "Server")
+      if (firstServer) {
+        setRoleMode("Client")
+        setSelectedTargetKey(firstServer.key)
+        setTransport(firstServer.rpcType === "WebSocket" ? "WebSocket" : "Socket")
+        setCustomEndpoint(firstServer.endpoint)
+      } else {
+        setRoleMode("Server")
+      }
+    }
+  }, [targets, tty?.running, tty?.role, tty?.transport, tty?.targetKey, selectedTargetKey])
+
+  const msgCount = tty?.messages.length ?? 0
+  // Auto-scroll timeline on new message
+  useEffect(() => {
+    if (msgCount > 0) {
+      timelineEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" })
+    }
+  }, [msgCount])
+
+  const handlePickTarget = (key: string) => {
+    setSelectedTargetKey(key)
+    if (!key || key === "__custom__") return
+    const matched = targets.find(t => t.key === key)
+    if (matched) {
+      setRoleMode(matched.suggestedTtyRole)
+      setTransport(matched.rpcType === "WebSocket" ? "WebSocket" : "Socket")
+      setCustomEndpoint(matched.endpoint)
+    }
+  }
 
   const handleSelectLocalFiles = async (files: FileList | null) => {
     if (!files?.length) return
@@ -82,27 +142,93 @@ export function TtySandbox() {
     if (added.length) setAttachments(prev => [...prev, ...added])
   }
 
-  const toggleMutation = useMutation({
-    mutationFn: (start: boolean) => (start ? api.startTty() : api.stopTty()),
+  const buildStartPayload = (): TtyModeConfig => {
+    if (roleMode === "Client") {
+      if (selectedTargetKey && selectedTargetKey !== "__custom__") {
+        return {
+          role: "Client",
+          targetKey: selectedTargetKey,
+        }
+      }
+      return {
+        role: "Client",
+        type: transport,
+        path: customEndpoint.trim(),
+      }
+    }
+    // Server mode
+    if (selectedTargetKey && selectedTargetKey !== "__custom__") {
+      return {
+        role: "Server",
+        targetKey: selectedTargetKey,
+      }
+    }
+    return {
+      role: "Server",
+      type: transport,
+      ...(customEndpoint.trim()
+        ? {
+            path: transport === "WebSocket" ? Number(customEndpoint.trim()) : customEndpoint.trim(),
+          }
+        : {}),
+    }
+  }
+
+  const startMutation = useMutation({
+    mutationFn: (cfg: TtyModeConfig) => api.startTty(cfg),
     onSuccess: next => {
       setTty(next)
+      queryClient.invalidateQueries({ queryKey: ["topology"] })
       pushToast({
         tone: "success",
-        title: next.running ? "WebTTY 协议沙盒已启动" : "WebTTY 协议沙盒已停止",
+        title:
+          next.role === "Client"
+            ? `WebTTY 客户端已发起连接 (${next.targetKey ?? next.targetEndpoint ?? ""})`
+            : "WebTTY 虚拟服务端已启动监听",
       })
     },
     onError: err => {
       pushToast({
         tone: "error",
-        title: "切换 WebTTY 沙盒失败",
+        title: "启动或连接 WebTTY 失败",
         detail: (err as Error).message,
       })
+    },
+  })
+
+  const stopMutation = useMutation({
+    mutationFn: () => api.stopTty(),
+    onSuccess: next => {
+      setTty(next)
+      queryClient.invalidateQueries({ queryKey: ["topology"] })
+      pushToast({ tone: "info", title: "WebTTY 会话已断开停止" })
+    },
+    onError: err => {
+      pushToast({
+        tone: "error",
+        title: "停止 WebTTY 失败",
+        detail: (err as Error).message,
+      })
+    },
+  })
+
+  const clearMutation = useMutation({
+    mutationFn: () => api.clearTtyMessages(),
+    onSuccess: next => {
+      setTty(next)
+      setReplyTarget(null)
     },
   })
 
   const sendMutation = useMutation({
     mutationFn: async () => {
       const segments: TtySegmentInput[] = []
+      if (replyTarget) {
+        segments.push({
+          type: "reply",
+          targetId: replyTarget.id,
+        })
+      }
       if (mentionBot) {
         segments.push({
           type: "mention",
@@ -145,6 +271,7 @@ export function TtySandbox() {
       setTty(next)
       setMessageText("")
       setImageUrl("")
+      setReplyTarget(null)
       setAttachments([])
     },
     onError: err => {
@@ -210,60 +337,272 @@ export function TtySandbox() {
     return out
   }
 
+  const renderStatusBadge = () => {
+    if (!tty?.running) return <Badge tone="neutral">未启动</Badge>
+    if (tty.connectionStatus === "connected") {
+      return <Badge tone="emerald">已连接 ({tty.connectedClients})</Badge>
+    }
+    if (tty.connectionStatus === "connecting") {
+      return <Badge tone="amber">连接目标中...</Badge>
+    }
+    if (tty.connectionStatus === "error") {
+      return <Badge tone="rose">连接异常</Badge>
+    }
+    return <Badge tone="indigo">监听中 ({tty.connectedClients})</Badge>
+  }
+
+  const serverTargets = targets.filter(t => t.rpcRole === "Server")
+  const clientTargets = targets.filter(t => t.rpcRole === "Client")
+  const canDispatch = !tty?.running
+    ? roleMode === "Server"
+    : tty.role === "Client"
+      ? tty.connectedClients > 0
+      : true
+
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-[330px_1fr] gap-4 items-start">
+    <div className="grid grid-cols-1 xl:grid-cols-[350px_1fr] gap-4 items-start">
       <Card className="p-4 space-y-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <MessageSquareCode className="w-4 h-4 text-indigo-500" />
-            <h2 className="text-sm font-semibold">全事件 WebTTY 调试沙盒</h2>
+            <h2 className="text-sm font-semibold">全事件 WebTTY 调试终端</h2>
           </div>
-          {tty?.running ? (
-            <Badge tone="emerald">监听中</Badge>
-          ) : (
-            <Badge tone="neutral">未启动</Badge>
-          )}
+          {renderStatusBadge()}
         </div>
 
         <p className="text-xs text-zinc-500 dark:text-zinc-400">
-          内置虚拟实现端服务器，支持本地图片/文件拖拽上传、交互按钮点击回调，以及撤回、戳一戳、入群与好友/加群请求事件联调。
+          既可作为 <strong>客户端 (Client)</strong> 直连任意已有 Server 项目配置进行联调，也可作为{" "}
+          <strong>虚拟服务端 (Server)</strong> 供 Client 插件接入。
         </p>
 
-        <div className="flex gap-2">
-          {tty?.running ? (
-            <Button
-              size="sm"
-              variant="danger"
-              className="w-full"
-              loading={toggleMutation.isPending}
-              onClick={() => toggleMutation.mutate(false)}
+        {/* Connection Mode & Existing Config Selector */}
+        <div className="space-y-2.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/50 p-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-300 flex items-center gap-1.5">
+              <Link2 className="w-3.5 h-3.5 text-indigo-500" />
+              连接角色与目标配置
+            </span>
+            <button
+              type="button"
+              onClick={() => targetsQuery.refetch()}
+              className="text-[11px] text-zinc-400 hover:text-indigo-500 inline-flex items-center gap-1 cursor-pointer"
+              title="刷新已有配置列表"
             >
-              <Square className="w-3.5 h-3.5" />
-              停止沙盒服务
-            </Button>
+              <RefreshCw className="w-3 h-3" />
+              刷新配置
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setRoleMode("Client")
+                if (selectedTargetKey && selectedTargetKey !== "__custom__") {
+                  const t = targets.find(x => x.key === selectedTargetKey)
+                  if (t?.rpcRole !== "Server") {
+                    const firstSrv = serverTargets[0]
+                    setSelectedTargetKey(firstSrv ? firstSrv.key : "__custom__")
+                    if (firstSrv) {
+                      setTransport(firstSrv.rpcType === "WebSocket" ? "WebSocket" : "Socket")
+                      setCustomEndpoint(firstSrv.endpoint)
+                    }
+                  }
+                } else if (!selectedTargetKey && serverTargets[0]) {
+                  setSelectedTargetKey(serverTargets[0].key)
+                  setTransport(serverTargets[0].rpcType === "WebSocket" ? "WebSocket" : "Socket")
+                  setCustomEndpoint(serverTargets[0].endpoint)
+                }
+              }}
+              className={`h-8 rounded-lg text-xs font-medium border cursor-pointer ${
+                roleMode === "Client"
+                  ? "bg-indigo-600 text-white border-indigo-500"
+                  : "border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900"
+              }`}
+            >
+              客户端直连 (Client)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setRoleMode("Server")
+                if (selectedTargetKey && selectedTargetKey !== "__custom__") {
+                  const t = targets.find(x => x.key === selectedTargetKey)
+                  if (t?.rpcRole === "Server") {
+                    setSelectedTargetKey("")
+                    setCustomEndpoint("")
+                  }
+                }
+              }}
+              className={`h-8 rounded-lg text-xs font-medium border cursor-pointer ${
+                roleMode === "Server"
+                  ? "bg-indigo-600 text-white border-indigo-500"
+                  : "border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900"
+              }`}
+            >
+              服务端监听 (Server)
+            </button>
+          </div>
+
+          {roleMode === "Client" ? (
+            <div className="space-y-2">
+              <div>
+                <label className="text-[11px] text-zinc-500">选择要连接的已有配置 (Server)</label>
+                <select
+                  value={selectedTargetKey || (serverTargets.length === 0 ? "__custom__" : "")}
+                  onChange={e => handlePickTarget(e.target.value)}
+                  className="mt-0.5 h-9 w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 text-xs"
+                >
+                  {serverTargets.length === 0 && (
+                    <option value="__custom__">手工输入自定义 Socket / WS 地址...</option>
+                  )}
+                  {serverTargets.map(t => {
+                    const running = t.state === "RUNNING_CLEAN" || t.state === "RUNNING_DIRTY"
+                    return (
+                      <option key={t.key} value={t.key}>
+                        {running ? "🟢 [运行中]" : "⚪ [未启动]"} {t.key} ({t.typeName} ·{" "}
+                        {t.rpcType})
+                      </option>
+                    )
+                  })}
+                  {serverTargets.length > 0 && (
+                    <option value="__custom__">手工输入自定义 Socket / WS 地址...</option>
+                  )}
+                </select>
+              </div>
+
+              {(selectedTargetKey === "__custom__" || serverTargets.length === 0) && (
+                <div className="grid grid-cols-[104px_1fr] gap-1.5">
+                  <select
+                    value={transport}
+                    onChange={e => setTransport(e.target.value as "Socket" | "WebSocket")}
+                    className="h-9 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 text-xs"
+                  >
+                    <option value="Socket">Socket</option>
+                    <option value="WebSocket">WebSocket</option>
+                  </select>
+                  <Input
+                    placeholder={
+                      transport === "WebSocket"
+                        ? "ws://127.0.0.1:2536"
+                        : "App/my-bot 或 tcp://127.0.0.1:9000"
+                    }
+                    value={customEndpoint}
+                    onChange={e => setCustomEndpoint(e.target.value)}
+                  />
+                </div>
+              )}
+            </div>
           ) : (
+            <div className="space-y-2">
+              <div>
+                <label className="text-[11px] text-zinc-500">监听绑定方式</label>
+                <select
+                  value={selectedTargetKey}
+                  onChange={e => handlePickTarget(e.target.value)}
+                  className="mt-0.5 h-9 w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 text-xs"
+                >
+                  <option value="">默认内置沙盒路径 (Project/TTY/Philia)</option>
+                  {clientTargets.map(t => (
+                    <option key={t.key} value={t.key}>
+                      匹配已有客户端配置: {t.key} ({t.rpcType} → {t.endpoint || "默认"})
+                    </option>
+                  ))}
+                  <option value="__custom__">自定义监听 Socket 路径或 WS 端口...</option>
+                </select>
+              </div>
+
+              {selectedTargetKey === "__custom__" && (
+                <div className="grid grid-cols-[104px_1fr] gap-1.5">
+                  <select
+                    value={transport}
+                    onChange={e => setTransport(e.target.value as "Socket" | "WebSocket")}
+                    className="h-9 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 text-xs"
+                  >
+                    <option value="Socket">Socket</option>
+                    <option value="WebSocket">WebSocket</option>
+                  </select>
+                  <Input
+                    placeholder={
+                      transport === "WebSocket"
+                        ? "监听端口 (如 2536，0 为随机)"
+                        : "自定义 Socket 路径"
+                    }
+                    value={customEndpoint}
+                    onChange={e => setCustomEndpoint(e.target.value)}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="flex gap-2 pt-1">
             <Button
               size="sm"
               variant="primary"
-              className="w-full"
-              loading={toggleMutation.isPending}
-              onClick={() => toggleMutation.mutate(true)}
+              className="flex-1"
+              loading={startMutation.isPending}
+              onClick={() => startMutation.mutate(buildStartPayload())}
             >
               <Play className="w-3.5 h-3.5" />
-              一键启动沙盒
+              {tty?.running
+                ? roleMode === "Client"
+                  ? "切换/重连目标"
+                  : "应用并重启监听"
+                : roleMode === "Client"
+                  ? "连接目标配置"
+                  : "启动沙盒监听"}
             </Button>
-          )}
+            {tty?.running && (
+              <Button
+                size="sm"
+                variant="danger"
+                loading={stopMutation.isPending}
+                onClick={() => stopMutation.mutate()}
+              >
+                <Square className="w-3.5 h-3.5" />
+                断开
+              </Button>
+            )}
+          </div>
         </div>
 
         {tty?.running && (
-          <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/60 p-2.5 space-y-1 text-xs">
-            <div className="text-zinc-500">Socket 接入地址（已在配置下拉框自动注入）：</div>
+          <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/60 p-2.5 space-y-1.5 text-xs">
+            <div className="flex items-center justify-between text-zinc-500">
+              <span>
+                当前模式:{" "}
+                <strong className="text-zinc-800 dark:text-zinc-200">
+                  {tty.transport ?? "Socket"} · {tty.role ?? "Server"}
+                </strong>
+              </span>
+              <span>
+                活动对端: <strong>{tty.connectedClients}</strong>
+              </span>
+            </div>
             <div className="font-mono text-[11px] break-all text-indigo-500">
-              file://{tty.listenPath}
+              {tty.role === "Client"
+                ? `${tty.targetKey ? `${tty.targetKey} → ` : ""}${tty.targetEndpoint ?? tty.listenPath}`
+                : tty.transport === "WebSocket"
+                  ? tty.listenPath
+                  : `file://${tty.listenPath}`}
             </div>
-            <div className="text-zinc-500 pt-1">
-              已接入应用端客户端数：<strong>{tty.connectedClients}</strong>
-            </div>
+            {tty.role === "Client" && tty.connectedClients === 0 && (
+              <div className="text-[11px] text-amber-600 dark:text-amber-400">
+                等待目标服务端握手响应（若目标项目尚未启动，启动后将自动建立连接）。
+              </div>
+            )}
+            {(tty.peers?.filter(p => p.open).length ?? 0) > 0 && (
+              <div className="flex flex-wrap gap-1 pt-0.5">
+                {tty.peers
+                  ?.filter(p => p.open)
+                  .map((p, idx) => (
+                    <Badge key={`${p.id}-${idx}`} tone="emerald">
+                      对端: {p.name} {p.id ? `(${p.id.slice(-6)})` : ""}
+                    </Badge>
+                  ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -339,6 +678,7 @@ export function TtySandbox() {
             <Button
               size="xs"
               variant="outline"
+              disabled={!canDispatch}
               loading={eventMutation.isPending}
               onClick={() => eventMutation.mutate({ eventKind: "poke" })}
             >
@@ -348,6 +688,7 @@ export function TtySandbox() {
             <Button
               size="xs"
               variant="outline"
+              disabled={!canDispatch}
               loading={eventMutation.isPending}
               onClick={() =>
                 eventMutation.mutate({
@@ -361,6 +702,7 @@ export function TtySandbox() {
             <Button
               size="xs"
               variant="outline"
+              disabled={!canDispatch}
               loading={eventMutation.isPending}
               onClick={() => eventMutation.mutate({ eventKind: "group_member_increase" })}
             >
@@ -370,6 +712,7 @@ export function TtySandbox() {
             <Button
               size="xs"
               variant="outline"
+              disabled={!canDispatch}
               loading={eventMutation.isPending}
               onClick={() =>
                 eventMutation.mutate({
@@ -383,6 +726,7 @@ export function TtySandbox() {
             <Button
               size="xs"
               variant="outline"
+              disabled={!canDispatch}
               loading={eventMutation.isPending}
               onClick={() =>
                 eventMutation.mutate({
@@ -396,6 +740,7 @@ export function TtySandbox() {
             <Button
               size="xs"
               variant="outline"
+              disabled={!canDispatch}
               loading={eventMutation.isPending}
               onClick={() =>
                 eventMutation.mutate({
@@ -411,14 +756,14 @@ export function TtySandbox() {
       </Card>
 
       <Card
-        className="flex flex-col h-[640px] overflow-hidden"
+        className="flex flex-col h-[680px] overflow-hidden"
         onDragOver={e => e.preventDefault()}
         onDrop={e => {
           e.preventDefault()
           handleSelectLocalFiles(e.dataTransfer.files)
         }}
       >
-        <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between">
+        <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2">
           <div>
             <div className="text-sm font-semibold">
               {scene === "group"
@@ -435,14 +780,28 @@ export function TtySandbox() {
                 {tty?.pendingRequests?.filter(r => r.status === "pending").length} 条待处理请求
               </Badge>
             )}
-            <Badge tone="indigo">{tty?.messages.length ?? 0} 条时间线记录</Badge>
+            <Badge tone="indigo">{tty?.messages.length ?? 0} 条记录</Badge>
+            {(tty?.messages.length ?? 0) > 0 && (
+              <Button
+                size="xs"
+                variant="ghost"
+                loading={clearMutation.isPending}
+                onClick={() => clearMutation.mutate()}
+                title="清空当前沙盒时间线消息"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                清空
+              </Button>
+            )}
           </div>
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-zinc-50/50 dark:bg-zinc-950/50">
           {!tty?.messages.length ? (
             <div className="h-full flex items-center justify-center text-xs text-zinc-400 text-center px-6">
-              启动沙盒并在下方发送指令、拖拽本地图片/文件或触发左侧通知请求事件，所有应用端插件响应与撤回/戳一戳动作都会实时渲染在时间线中。
+              在左侧选择已有 Server
+              配置以客户端直连（或启动内置服务端监听），随后即可发送指令、拖拽图片/文件或注入模拟事件。该连接亦会实时呈现在「RPC
+              拓扑图」中。
             </div>
           ) : (
             tty.messages.map(m => {
@@ -475,6 +834,20 @@ export function TtySandbox() {
                       {m.senderName} ({m.senderId}){" "}
                       {new Date(m.timestamp).toLocaleTimeString("zh-CN", { hour12: false })}
                     </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setReplyTarget({
+                          id: m.id,
+                          summary: m.summary.slice(0, 36),
+                        })
+                      }
+                      className="text-zinc-400 hover:text-indigo-500 inline-flex items-center gap-0.5 cursor-pointer"
+                      title="引用回复该消息"
+                    >
+                      <CornerUpLeft className="w-3 h-3" />
+                      回复
+                    </button>
                     {m.recalled && <Badge tone="rose">已撤回</Badge>}
                   </div>
                   <div
@@ -514,7 +887,7 @@ export function TtySandbox() {
                             key={idx}
                             type="button"
                             onClick={() => {
-                              if (btn.link) {
+                              if (btn.link && /^https?:\/\//i.test(btn.link)) {
                                 window.open(btn.link, "_blank", "noopener,noreferrer")
                               } else if (btn.input) {
                                 setMessageText(btn.input)
@@ -537,9 +910,25 @@ export function TtySandbox() {
               )
             })
           )}
+          <div ref={timelineEndRef} />
         </div>
 
         <div className="p-3 border-t border-zinc-200 dark:border-zinc-800 space-y-2 bg-white dark:bg-zinc-900">
+          {replyTarget && (
+            <div className="flex items-center justify-between gap-2 rounded-lg bg-indigo-500/10 border border-indigo-500/30 px-2.5 py-1 text-xs text-indigo-700 dark:text-indigo-300">
+              <span className="truncate">
+                引用回复 #{replyTarget.id.slice(-6)}: {replyTarget.summary}
+              </span>
+              <button
+                type="button"
+                onClick={() => setReplyTarget(null)}
+                className="text-zinc-400 hover:text-rose-500 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {attachments.length > 0 && (
             <div className="flex flex-wrap gap-2 pb-1">
               {attachments.map((att, idx) => (
@@ -602,26 +991,37 @@ export function TtySandbox() {
 
           {showImageInput && (
             <Input
-              placeholder="输入模拟图片 URL（如 https://example.com/test.png）..."
+              placeholder="输入模拟发送的图片 URL (如 https://example.com/pic.png)"
               value={imageUrl}
               onChange={e => setImageUrl(e.target.value)}
             />
           )}
 
-          <div className="flex items-center gap-2">
+          <div className="flex gap-2">
             <Input
-              placeholder="输入测试消息或插件指令（支持拖拽本地图片/文件到此窗口）..."
+              placeholder={
+                canDispatch
+                  ? "输入消息或机器人触发指令（回车立即投递事件）..."
+                  : "请先在左侧连接处于运行中的目标配置..."
+              }
               value={messageText}
+              disabled={!canDispatch}
               onChange={e => setMessageText(e.target.value)}
               onKeyDown={e => {
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault()
-                  sendMutation.mutate()
+                  if (
+                    canDispatch &&
+                    (messageText.trim() || attachments.length > 0 || imageUrl.trim())
+                  ) {
+                    sendMutation.mutate()
+                  }
                 }
               }}
             />
             <Button
               variant="primary"
+              disabled={!canDispatch}
               loading={sendMutation.isPending}
               onClick={() => sendMutation.mutate()}
             >

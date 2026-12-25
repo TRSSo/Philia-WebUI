@@ -30,9 +30,11 @@ export class AuthController {
 
   constructor(
     public workspaceRoot: string,
-    private overrides: { host?: string; port?: number; token?: string } = {},
+    private overrides: { host?: string; port?: number; token?: string; configPath?: string } = {},
   ) {
-    this.configPath = Path.join(workspaceRoot, "Project", "WebUI", "config.yml")
+    this.configPath = overrides.configPath
+      ? Path.resolve(overrides.configPath)
+      : Path.join(workspaceRoot, "Project", "WebUI", "config.yml")
   }
 
   async init(): Promise<WebUiServerConfig> {
@@ -72,10 +74,11 @@ export class AuthController {
           : 168,
     }
 
-    await writeYamlAtomicPreservingComments(
-      this.configPath,
-      this.config as unknown as Record<string, unknown>,
-    )
+    const mergedToSave: Record<string, unknown> = {
+      ...(diskCfg as Record<string, unknown>),
+      ...this.config,
+    }
+    await writeYamlAtomicPreservingComments(this.configPath, mergedToSave)
     return this.config
   }
 

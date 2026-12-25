@@ -71,7 +71,7 @@ jobs:
         run: |
           pnpm pkg delete devDependencies
           mkdir temp
-          cp -a lib dist LICENSE package.json README.md temp
+          cp -a lib dist philia.yml LICENSE package.json README.md temp
           sed -e '/\/lib/d' -e '/\/dist/d' .gitignore > temp/.gitignore
           tar -C temp -cf "$RUNNER_TEMP/lib.tar" .
           tar -C dist -czf "$RUNNER_TEMP/philia-webui-dist.tar.gz" .

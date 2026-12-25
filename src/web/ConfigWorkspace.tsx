@@ -89,6 +89,7 @@ export function ConfigWorkspace() {
     setDraftObj(structuredClone(configQuery.data.config))
     setDraftYaml(configQuery.data.rawYaml)
     setYamlParseError(null)
+    setLastEditedSide("form")
     setUnsaved(false)
   }, [configQuery.data])
 
@@ -198,6 +199,9 @@ export function ConfigWorkspace() {
           <select
             value={selectedProject ? `${selectedProject.kind}:${selectedProject.instanceName}` : ""}
             onChange={e => {
+              if (unsaved && !window.confirm("当前有未保存的配置修改，确定丢弃并切换项目吗？")) {
+                return
+              }
               const [kind, ...rest] = e.target.value.split(":")
               if (kind === "impl" || kind === "app") {
                 selectProject({ kind, instanceName: rest.join(":") })
