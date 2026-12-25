@@ -1,7 +1,5 @@
-import { type Static, type TSchema, Type } from "typebox";
-import Format from "typebox/format";
-import Value from "typebox/value";
-export { Format, type Static, type TSchema, Type, Value };
+import type { Static, TSchema } from "typebox";
+export type { Static, TSchema };
 export declare const SECRET_MASK = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
 export declare function ensureSchemaFormats(): void;
 export type PhiliaWidgetKind = "text" | "password" | "number" | "port" | "select" | "multiselect" | "checkbox" | "tags" | "url" | "hidden" | "object";

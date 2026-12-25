@@ -1,5 +1,5 @@
 import { type PhiliaOptionItem } from "../shared/schema.js";
-import type { LogFileCategoryDto, LoggerEventDto, NoticeDto, PluginSummaryDto, ProjectConfigResponseDto, ProjectKind, ProjectSummaryDto, ProjectTemplateDto, SchemaBundleDto, TopologyGraphDto, TtySegmentInput, TtyStateDto, WsServerFrame } from "../shared/types.js";
+import type { LogFileCategoryDto, LoggerEventDto, NoticeDto, PluginMarketCatalogItemDto, PluginSummaryDto, ProjectConfigResponseDto, ProjectKind, ProjectMetricsDto, ProjectSummaryDto, ProjectTemplateDto, SchemaBundleDto, SubPluginInfoDto, TopologyGraphDto, TtySegmentInput, TtySimulateEventInput, TtyStateDto, WorkspaceBackupBundleDto, WsServerFrame } from "../shared/types.js";
 import { type HostPhiliaModules } from "./host-bridge.js";
 export declare class WorkspaceCoordinator {
     workspaceRoot: string;
@@ -9,10 +9,13 @@ export declare class WorkspaceCoordinator {
     private listeners;
     private logBatchBuffers;
     private logFlushTimer?;
+    private packetBatchBuffers;
+    private packetFlushTimer?;
     private pollTimer?;
     private zstdActiveCount;
     private ttyImpl;
     private ttyMessages;
+    private ttyPendingRequests;
     private ttyRunning;
     private ttyListenPath;
     constructor(workspaceRoot: string);
@@ -20,15 +23,22 @@ export declare class WorkspaceCoordinator {
     shutdown(): Promise<void>;
     onBroadcast(cb: (frame: WsServerFrame) => void): () => void;
     private emit;
+    private workspacePluginDirs;
     private projectDir;
     private projectKey;
     private ensureRuntimeRecord;
     private runWithProjectLock;
     private attachManagerSocketIfRunning;
     private enqueueLogEvent;
+    private enqueuePacketEvent;
     subscribeProjectLogs(projectKey: string, level?: number): Promise<void>;
     unsubscribeProjectLogs(projectKey: string): Promise<void>;
+    subscribeProjectPackets(projectKey: string, includeHeartbeat?: boolean): Promise<void>;
+    unsubscribeProjectPackets(projectKey: string): Promise<void>;
+    private sampleRuntimeMetrics;
+    getProjectMetrics(kind: ProjectKind, instanceName: string): Promise<ProjectMetricsDto | null>;
     private readRawConfigObj;
+    private findLocalPluginManifest;
     syncAllProjects(): Promise<ProjectSummaryDto[]>;
     listProjects(): Promise<ProjectSummaryDto[]>;
     broadcastProjectsSnapshot(): Promise<void>;
@@ -61,6 +71,21 @@ export declare class WorkspaceCoordinator {
     private stopProjectUnlocked;
     restartProject(kind: ProjectKind, instanceName: string): Promise<void>;
     deleteProject(kind: ProjectKind, instanceName: string): Promise<void>;
+    listProjectSubPlugins(kind: ProjectKind, instanceName: string): Promise<SubPluginInfoDto[]>;
+    setProjectSubPluginEnabled(kind: ProjectKind, instanceName: string, payload: {
+        id?: string;
+        name?: string;
+        enabled: boolean;
+    }): Promise<SubPluginInfoDto[]>;
+    reloadProjectSubPlugins(kind: ProjectKind, instanceName: string): Promise<SubPluginInfoDto[]>;
+    exportWorkspaceBackup(): Promise<WorkspaceBackupBundleDto>;
+    importWorkspaceBackup(payload: {
+        bundle: WorkspaceBackupBundleDto;
+        overwrite?: boolean;
+    }): Promise<{
+        imported: string[];
+        skipped: string[];
+    }>;
     getMemoryLogs(kind: ProjectKind, instanceName: string, opts: {
         level?: number;
         lines?: number;
@@ -84,13 +109,31 @@ export declare class WorkspaceCoordinator {
     private matchTopologyTarget;
     linkTopologyProjects(implName: string, appName: string): Promise<TopologyGraphDto>;
     unlinkTopologyEdge(clientKey: string, rawPath: string): Promise<TopologyGraphDto>;
+    private inspectPluginGitMeta;
     listPlugins(): Promise<PluginSummaryDto[]>;
+    listPluginMarket(): Promise<PluginMarketCatalogItemDto[]>;
+    private validateGitRepoUrl;
+    installGitPlugin(opts: {
+        repoUrl: string;
+        name?: string;
+        branch?: string;
+    }): Promise<{
+        pluginName: string;
+        branch: string;
+        plugins: PluginSummaryDto[];
+    }>;
+    updateGitPlugin(name: string): Promise<{
+        branch?: string;
+        commit?: string;
+        plugins: PluginSummaryDto[];
+    }>;
     scaffoldPlugin(opts: {
         name: string;
         runtime: "typescript" | "rust";
     }): Promise<PluginSummaryDto[]>;
     buildWorkspacePlugin(name: string): Promise<PluginSummaryDto[]>;
     getTtyState(): TtyStateDto;
+    private appendTtyBubble;
     startTtySandbox(): Promise<TtyStateDto>;
     stopTtySandbox(): Promise<TtyStateDto>;
     sendTtySandboxMessage(input: {
@@ -102,4 +145,5 @@ export declare class WorkspaceCoordinator {
         groupName?: string;
         segments: TtySegmentInput[];
     }): Promise<TtyStateDto>;
+    simulateTtySandboxEvent(input: TtySimulateEventInput): Promise<TtyStateDto>;
 }

@@ -16,4 +16,5 @@ export interface HostPhiliaModules {
     TtyImplClass: any;
 }
 export declare function tryLoadHostPhilia(workspaceRoot: string): Promise<HostPhiliaModules | null>;
+export declare function computeOverlongUdsCandidates(socketFilePath: string): string[];
 export declare function connectManagerRpc(projectDir: string, hostMods: HostPhiliaModules | null): Promise<ManagerRpcConnection>;
