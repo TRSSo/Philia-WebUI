@@ -1,0 +1,41 @@
+import type { IncomingMessage } from "node:http";
+export declare const SESSION_COOKIE_NAME = "philia_webui_sid";
+export interface WebUiServerConfig {
+    host: string;
+    port: number;
+    access_token: string;
+    allowed_origins: string[];
+    session_ttl_hours: number;
+}
+export declare class AuthController {
+    workspaceRoot: string;
+    private overrides;
+    config: WebUiServerConfig;
+    configPath: string;
+    private sessions;
+    private failedAttempts;
+    constructor(workspaceRoot: string, overrides?: {
+        host?: string;
+        port?: number;
+        token?: string;
+    });
+    init(): Promise<WebUiServerConfig>;
+    verifyToken(candidate: string | undefined | null): boolean;
+    checkRateLimit(ip: string): boolean;
+    recordFailure(ip: string): void;
+    clearFailures(ip: string): void;
+    createSession(ip: string): {
+        sid: string;
+        maxAgeSec: number;
+    };
+    revokeSession(sid: string | undefined): void;
+    verifySessionId(sid: string | undefined): boolean;
+    parseCookieHeader(cookieHeader: string | undefined): Record<string, string>;
+    isAuthenticatedRequest(headers: {
+        cookie?: string;
+        authorization?: string;
+    }): boolean;
+    buildSetCookieHeader(sid: string, maxAgeSec: number, isHttps?: boolean): string;
+    buildClearCookieHeader(): string;
+    verifyWebSocketUpgrade(req: IncomingMessage, boundPort: number): boolean;
+}
