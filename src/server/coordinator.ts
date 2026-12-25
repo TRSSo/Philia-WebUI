@@ -76,6 +76,15 @@ const OFFICIAL_PLUGIN_MARKET: Array<Omit<PluginMarketCatalogItemDto, "installed"
     official: true,
   },
   {
+    id: "Yunzai-Philia-Plugin",
+    name: "Yunzai-Philia-Plugin",
+    repoUrl: "https://github.com/TRSSo/Yunzai-Philia-Plugin.git",
+    runtime: "typescript",
+    kinds: ["impl"],
+    description: "Yunzai 生态桥接插件，将 Yunzai Bot 适配器无缝接入 Philia 协议网络",
+    official: true,
+  },
+  {
     id: "Philia-App-Template",
     name: "Philia-App-Template",
     repoUrl: "https://github.com/TRSSo/Philia-App-Template.git",
@@ -94,6 +103,10 @@ const OFFICIAL_PLUGIN_MARKET: Array<Omit<PluginMarketCatalogItemDto, "installed"
     official: true,
   },
 ]
+
+const CRASH_LOOP_WINDOW_MS = 120_000
+const CRASH_LOOP_MAX_ATTEMPTS = 5
+const MARKET_CACHE_TTL_MS = 5 * 60_000
 
 interface MetricsRateSnapshot {
   ts: number
@@ -117,6 +130,9 @@ interface ManagedProjectRuntime {
   includeHeartbeatPackets: boolean
   lastMetricsSample?: MetricsRateSnapshot
   latestMetrics?: ProjectMetricsDto
+  userStopped?: boolean
+  restartAttempts: number[]
+  restartTimer?: NodeJS.Timeout
   mutex: Promise<unknown>
 }
 
@@ -204,6 +220,16 @@ export class WorkspaceCoordinator {
   private zstdActiveCount = 0
 
   readonly selfProjectKey?: string
+  readonly autoRestart: boolean
+  readonly alertWebhookUrl?: string
+  readonly pluginRegistryUrl?: string
+  readonly restartBaseDelayMs: number
+  private shuttingDown = false
+  private remoteMarketCache?: {
+    url: string
+    fetchedAt: number
+    items: Array<Omit<PluginMarketCatalogItemDto, "installed">>
+  }
 
   // Embedded Web TTY Sandbox state
   private ttyImpl: any = null
@@ -222,9 +248,22 @@ export class WorkspaceCoordinator {
 
   constructor(
     public workspaceRoot: string,
-    opts?: { selfProjectKey?: string },
+    opts?: {
+      selfProjectKey?: string
+      autoRestart?: boolean
+      alertWebhookUrl?: string
+      pluginRegistryUrl?: string
+      restartBaseDelayMs?: number
+    },
   ) {
     this.selfProjectKey = opts?.selfProjectKey
+    this.autoRestart = Boolean(opts?.autoRestart)
+    this.alertWebhookUrl = opts?.alertWebhookUrl?.trim() || undefined
+    this.pluginRegistryUrl = opts?.pluginRegistryUrl?.trim() || undefined
+    this.restartBaseDelayMs =
+      typeof opts?.restartBaseDelayMs === "number" && opts.restartBaseDelayMs > 0
+        ? opts.restartBaseDelayMs
+        : 1000
   }
 
   async init() {
@@ -249,12 +288,100 @@ export class WorkspaceCoordinator {
   }
 
   async shutdown() {
+    this.shuttingDown = true
     if (this.pollTimer) clearInterval(this.pollTimer)
     if (this.logFlushTimer) clearTimeout(this.logFlushTimer)
     if (this.packetFlushTimer) clearTimeout(this.packetFlushTimer)
+    for (const r of this.runtimes.values()) {
+      if (r.restartTimer) {
+        clearTimeout(r.restartTimer)
+        r.restartTimer = undefined
+      }
+    }
     await this.stopTtySandbox().catch(() => {})
     await Promise.allSettled([...this.runtimes.values()].map(r => r.conn?.close()))
     this.runtimes.clear()
+  }
+
+  async sendAlertWebhook(
+    event: "crash_loop" | "notice",
+    payload: { title: string; body: string; projectKey?: string; noticeId?: string },
+  ): Promise<boolean> {
+    if (!this.alertWebhookUrl) return false
+    try {
+      const targetUrl = this.alertWebhookUrl.trim()
+      const lower = targetUrl.toLowerCase()
+      const isBark = lower.includes("api.day.app") || lower.includes("/bark/")
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 5000)
+      timer.unref?.()
+      try {
+        if (isBark) {
+          const cleanBase = targetUrl.replace(/\/+$/, "")
+          const barkUrl = `${cleanBase}/${encodeURIComponent(payload.title)}/${encodeURIComponent(payload.body)}`
+          await fetch(barkUrl, { method: "GET", signal: controller.signal })
+        } else {
+          await fetch(targetUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              event,
+              title: payload.title,
+              body: payload.body,
+              ...(payload.projectKey ? { projectKey: payload.projectKey } : {}),
+              ...(payload.noticeId ? { noticeId: payload.noticeId } : {}),
+              timestamp: Date.now(),
+            }),
+            signal: controller.signal,
+          })
+        }
+        return true
+      } finally {
+        clearTimeout(timer)
+      }
+    } catch {
+      return false
+    }
+  }
+
+  private handleUnexpectedDisconnect(rec: ManagedProjectRuntime): void {
+    if (this.shuttingDown || rec.userStopped) return
+    if (rec.transientState === "STOPPING" || rec.transientState === "RESTARTING") return
+    if (this.selfProjectKey && rec.key === this.selfProjectKey) return
+    if (!this.autoRestart) return
+
+    const now = Date.now()
+    rec.restartAttempts = rec.restartAttempts.filter(ts => now - ts < CRASH_LOOP_WINDOW_MS)
+    if (rec.restartAttempts.length >= CRASH_LOOP_MAX_ATTEMPTS) {
+      rec.transientState = "ERROR"
+      rec.lastError = `异常掉线自动重启已熔断（${Math.round(CRASH_LOOP_WINDOW_MS / 1000)}s 内连续失败 ${CRASH_LOOP_MAX_ATTEMPTS} 次）`
+      this.broadcastProjectsSnapshot().catch(() => {})
+      this.sendAlertWebhook("crash_loop", {
+        title: `Philia 崩溃熔断: ${rec.key}`,
+        body: rec.lastError,
+        projectKey: rec.key,
+      }).catch(() => {})
+      return
+    }
+
+    rec.restartAttempts.push(now)
+    const attempt = rec.restartAttempts.length
+    const backoffMs = Math.min(30_000, this.restartBaseDelayMs * 2 ** (attempt - 1))
+    rec.transientState = "RESTARTING"
+    rec.lastError = `连接意外断开，将于 ${(backoffMs / 1000).toFixed(1)}s 后尝试第 ${attempt}/${CRASH_LOOP_MAX_ATTEMPTS} 次自动拉起`
+    this.broadcastProjectsSnapshot().catch(() => {})
+
+    if (rec.restartTimer) clearTimeout(rec.restartTimer)
+    rec.restartTimer = setTimeout(() => {
+      rec.restartTimer = undefined
+      if (this.shuttingDown || rec.userStopped) return
+      this.startProject(rec.kind, rec.instanceName).catch(err => {
+        rec.transientState = "ERROR"
+        rec.lastError = `自动重启失败: ${(err as Error)?.message ?? String(err)}`
+        this.broadcastProjectsSnapshot().catch(() => {})
+      })
+    }, backoffMs)
+    rec.restartTimer.unref?.()
   }
 
   onBroadcast(cb: (frame: WsServerFrame) => void): () => void {
@@ -297,6 +424,7 @@ export class WorkspaceCoordinator {
         packetSubCount: 0,
         followingPacketsRpc: false,
         includeHeartbeatPackets: false,
+        restartAttempts: [],
         mutex: Promise.resolve(),
       }
       this.runtimes.set(key, rec)
@@ -318,14 +446,27 @@ export class WorkspaceCoordinator {
     try {
       const conn = await connectManagerRpc(rec.dir, this.hostMods)
       rec.conn = conn
+      rec.userStopped = false
       if (!rec.activeConfigHash) {
         const cfg = await this.readRawConfigObj(rec.dir)
         if (cfg) rec.activeConfigHash = computeConfigHash(cfg)
       }
 
-      conn.onPush("newNotice", () => {
+      conn.onPush("newNotice", (notice: any) => {
         this.broadcastNoticesSnapshot().catch(() => {})
         this.broadcastProjectsSnapshot().catch(() => {})
+        if (
+          notice &&
+          typeof notice === "object" &&
+          (notice.priority === "urgent" || notice.kind === "qr" || notice.kind === "captcha")
+        ) {
+          this.sendAlertWebhook("notice", {
+            title: `Philia 紧急通知: ${rec.key}`,
+            body: String(notice.name ?? notice.desc ?? notice.kind ?? "需要人工处理"),
+            projectKey: rec.key,
+            noticeId: typeof notice.id === "string" ? notice.id : undefined,
+          }).catch(() => {})
+        }
       })
       conn.onPush("updateNotice", () => {
         this.broadcastNoticesSnapshot().catch(() => {})
@@ -350,6 +491,7 @@ export class WorkspaceCoordinator {
           rec.lastMetricsSample = undefined
           this.broadcastProjectsSnapshot().catch(() => {})
           this.broadcastNoticesSnapshot().catch(() => {})
+          this.handleUnexpectedDisconnect(rec)
         }
       })
 
@@ -1055,6 +1197,11 @@ export class WorkspaceCoordinator {
   }
 
   private async startProjectUnlocked(rec: ManagedProjectRuntime): Promise<void> {
+    rec.userStopped = false
+    if (rec.restartTimer) {
+      clearTimeout(rec.restartTimer)
+      rec.restartTimer = undefined
+    }
     if (await this.attachManagerSocketIfRunning(rec)) return
 
     const cfg = await this.readRawConfigObj(rec.dir)
@@ -1151,6 +1298,11 @@ export class WorkspaceCoordinator {
   }
 
   private async stopProjectUnlocked(rec: ManagedProjectRuntime): Promise<void> {
+    rec.userStopped = true
+    if (rec.restartTimer) {
+      clearTimeout(rec.restartTimer)
+      rec.restartTimer = undefined
+    }
     if (!(await this.attachManagerSocketIfRunning(rec)) || !rec.conn) {
       rec.transientState = undefined
       await this.broadcastProjectsSnapshot()
@@ -2243,19 +2395,102 @@ export class WorkspaceCoordinator {
     return out
   }
 
-  async listPluginMarket(): Promise<PluginMarketCatalogItemDto[]> {
-    const installed = await this.listPlugins()
+  private async fetchRemotePluginRegistry(): Promise<
+    Array<Omit<PluginMarketCatalogItemDto, "installed">>
+  > {
+    if (!this.pluginRegistryUrl) return []
+    const now = Date.now()
+    if (
+      this.remoteMarketCache &&
+      this.remoteMarketCache.url === this.pluginRegistryUrl &&
+      now - this.remoteMarketCache.fetchedAt < MARKET_CACHE_TTL_MS
+    ) {
+      return this.remoteMarketCache.items
+    }
+    try {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 5000)
+      timer.unref?.()
+      try {
+        const res = await fetch(this.pluginRegistryUrl, {
+          headers: { Accept: "application/json" },
+          signal: controller.signal,
+        })
+        if (!res.ok) return []
+        const raw = await res.json()
+        const arr = Array.isArray(raw)
+          ? raw
+          : raw && typeof raw === "object" && Array.isArray((raw as any).plugins)
+            ? (raw as any).plugins
+            : []
+        const items: Array<Omit<PluginMarketCatalogItemDto, "installed">> = []
+        for (const entry of arr) {
+          if (!entry || typeof entry !== "object") continue
+          const repoUrl = typeof entry.repoUrl === "string" ? entry.repoUrl.trim() : ""
+          const name = typeof entry.name === "string" ? entry.name.trim() : ""
+          if (!repoUrl || !name) continue
+          const runtime = entry.runtime === "rust" ? "rust" : "typescript"
+          const kinds: ProjectKind[] = Array.isArray(entry.kinds)
+            ? entry.kinds.filter((k: unknown): k is ProjectKind => k === "impl" || k === "app")
+            : ["app"]
+          items.push({
+            id: typeof entry.id === "string" && entry.id.trim() ? entry.id.trim() : name,
+            name,
+            repoUrl,
+            runtime,
+            kinds: kinds.length > 0 ? kinds : ["app"],
+            description: typeof entry.description === "string" ? entry.description : "",
+            official: Boolean(entry.official),
+          })
+        }
+        this.remoteMarketCache = { url: this.pluginRegistryUrl, fetchedAt: now, items }
+        return items
+      } finally {
+        clearTimeout(timer)
+      }
+    } catch {
+      return this.remoteMarketCache?.url === this.pluginRegistryUrl
+        ? this.remoteMarketCache.items
+        : []
+    }
+  }
+
+  async listPluginMarket(filter?: {
+    runtime?: "typescript" | "rust"
+    q?: string
+  }): Promise<PluginMarketCatalogItemDto[]> {
+    const [installed, remoteItems] = await Promise.all([
+      this.listPlugins(),
+      this.fetchRemotePluginRegistry(),
+    ])
     const installedNames = new Set(installed.map(p => p.name.toLowerCase()))
     const installedUrls = new Set(
       installed.map(p => p.gitRemoteUrl?.replace(/\.git$/i, "").toLowerCase()).filter(Boolean),
     )
-    return OFFICIAL_PLUGIN_MARKET.map(item => {
+
+    const mergedMap = new Map<string, Omit<PluginMarketCatalogItemDto, "installed">>()
+    for (const item of OFFICIAL_PLUGIN_MARKET) {
+      mergedMap.set(item.name.toLowerCase(), item)
+    }
+    for (const item of remoteItems) {
+      mergedMap.set(item.name.toLowerCase(), item)
+    }
+
+    const keyword = filter?.q?.trim().toLowerCase()
+    const out: PluginMarketCatalogItemDto[] = []
+    for (const item of mergedMap.values()) {
+      if (filter?.runtime && item.runtime !== filter.runtime) continue
+      if (keyword) {
+        const hay = `${item.id} ${item.name} ${item.description} ${item.repoUrl}`.toLowerCase()
+        if (!hay.includes(keyword)) continue
+      }
       const cleanUrl = item.repoUrl.replace(/\.git$/i, "").toLowerCase()
-      return {
+      out.push({
         ...item,
         installed: installedNames.has(item.name.toLowerCase()) || installedUrls.has(cleanUrl),
-      }
-    })
+      })
+    }
+    return out
   }
 
   private validateGitRepoUrl(rawUrl: string): { url: string; derivedName: string } {

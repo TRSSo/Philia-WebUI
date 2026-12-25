@@ -77,6 +77,11 @@ export const api = {
     requestJson<{ ok: true }>("/api/v1/auth/logout", {
       method: "POST",
     }),
+  rotateToken: (newToken?: string) =>
+    requestJson<{ ok: true; token: string; revokedSessions: number }>("/api/v1/auth/rotate-token", {
+      method: "POST",
+      body: JSON.stringify(newToken ? { newToken } : {}),
+    }),
 
   getMeta: () => requestJson<ServerMetaDto>("/api/v1/meta"),
 
@@ -276,12 +281,17 @@ export const api = {
   getPlugins: async () =>
     (await requestJson<{ ok: true; plugins: PluginSummaryDto[] }>("/api/v1/plugins")).plugins,
 
-  getPluginMarket: async () =>
-    (
+  getPluginMarket: async (opts?: { runtime?: "typescript" | "rust" | "all"; q?: string }) => {
+    const params = new URLSearchParams()
+    if (opts?.runtime && opts.runtime !== "all") params.set("runtime", opts.runtime)
+    if (opts?.q?.trim()) params.set("q", opts.q.trim())
+    const qs = params.toString()
+    return (
       await requestJson<{ ok: true; catalog: PluginMarketCatalogItemDto[] }>(
-        "/api/v1/plugins/market",
+        `/api/v1/plugins/market${qs ? `?${qs}` : ""}`,
       )
-    ).catalog,
+    ).catalog
+  },
 
   installGitPlugin: (payload: { repoUrl: string; name?: string; branch?: string }) =>
     requestJson<{

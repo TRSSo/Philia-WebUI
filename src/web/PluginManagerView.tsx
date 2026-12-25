@@ -25,6 +25,8 @@ export function PluginManagerView() {
   const [newRuntime, setNewRuntime] = useState<"typescript" | "rust">("typescript")
   const [customGitUrl, setCustomGitUrl] = useState("")
   const [customGitBranch, setCustomGitBranch] = useState("")
+  const [marketRuntime, setMarketRuntime] = useState<"all" | "typescript" | "rust">("all")
+  const [marketQueryText, setMarketQueryText] = useState("")
 
   const runningApps = projects.filter(
     p => p.kind === "app" && (p.state === "RUNNING_CLEAN" || p.state === "RUNNING_DIRTY"),
@@ -48,8 +50,12 @@ export function PluginManagerView() {
   })
 
   const marketQuery = useQuery({
-    queryKey: ["plugin-market"],
-    queryFn: () => api.getPluginMarket(),
+    queryKey: ["plugin-market", marketRuntime, marketQueryText],
+    queryFn: () =>
+      api.getPluginMarket({
+        runtime: marketRuntime,
+        q: marketQueryText,
+      }),
   })
 
   const subPluginsQuery = useQuery({
@@ -176,6 +182,31 @@ export function PluginManagerView() {
               自动探测预编译 <code className="font-mono">lib</code>{" "}
               分支（免本地编译开箱即用），支持任意 HTTPS Git 插件源安装与在线拉取更新。
             </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 p-0.5 text-xs">
+              {(["all", "typescript", "rust"] as const).map(rt => (
+                <button
+                  key={rt}
+                  type="button"
+                  onClick={() => setMarketRuntime(rt)}
+                  className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                    marketRuntime === rt
+                      ? "bg-indigo-600 text-white"
+                      : "text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
+                  }`}
+                >
+                  {rt === "all" ? "全部" : rt === "typescript" ? "TS" : "Rust"}
+                </button>
+              ))}
+            </div>
+            <div className="w-48">
+              <Input
+                placeholder="筛选插件名称/描述..."
+                value={marketQueryText}
+                onChange={e => setMarketQueryText(e.target.value)}
+              />
+            </div>
           </div>
         </div>
 

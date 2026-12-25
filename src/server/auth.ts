@@ -14,6 +14,11 @@ export interface WebUiServerConfig {
   access_token: string
   allowed_origins: string[]
   session_ttl_hours: number
+  trust_proxy: boolean
+  public_url?: string
+  auto_restart: boolean
+  alert_webhook_url?: string
+  plugin_registry_url?: string
 }
 
 interface SessionRecord {
@@ -22,19 +27,48 @@ interface SessionRecord {
   ip: string
 }
 
+interface PersistedSessionsFile {
+  version: 1
+  sessions: Record<string, SessionRecord>
+}
+
+function hashSessionId(sid: string): string {
+  return crypto.createHash("sha256").update(sid).digest("hex")
+}
+
+function writeFileAtomicSync(filePath: string, content: string, mode = 0o600): void {
+  const dir = Path.dirname(filePath)
+  fss.mkdirSync(dir, { recursive: true })
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
+  fss.writeFileSync(tmpPath, content, { encoding: "utf8", mode })
+  fss.renameSync(tmpPath, filePath)
+}
+
 export class AuthController {
   config!: WebUiServerConfig
   configPath: string
+  sessionsPath: string
   private sessions = new Map<string, SessionRecord>()
   private failedAttempts = new Map<string, { count: number; resetAt: number }>()
 
   constructor(
     public workspaceRoot: string,
-    private overrides: { host?: string; port?: number; token?: string; configPath?: string } = {},
+    private overrides: {
+      host?: string
+      port?: number
+      token?: string
+      configPath?: string
+      trustProxy?: boolean
+      publicUrl?: string
+      autoRestart?: boolean
+      alertWebhookUrl?: string
+      pluginRegistryUrl?: string
+    } = {},
   ) {
     this.configPath = overrides.configPath
       ? Path.resolve(overrides.configPath)
       : Path.join(workspaceRoot, "Project", "WebUI", "config.yml")
+    this.sessionsPath = Path.join(Path.dirname(this.configPath), "sessions.json")
   }
 
   async init(): Promise<WebUiServerConfig> {
@@ -49,9 +83,27 @@ export class AuthController {
     const generatedToken = crypto.randomBytes(32).toString("base64url")
     const token =
       this.overrides.token?.trim() ||
-      (typeof diskCfg.access_token === "string" && diskCfg.access_token.trim().length >= 16
+      (typeof diskCfg.access_token === "string" && diskCfg.access_token.trim().length >= 8
         ? diskCfg.access_token.trim()
         : generatedToken)
+
+    const publicUrl =
+      this.overrides.publicUrl?.trim() ||
+      (typeof diskCfg.public_url === "string" && diskCfg.public_url.trim()
+        ? diskCfg.public_url.trim()
+        : undefined)
+
+    const alertWebhookUrl =
+      this.overrides.alertWebhookUrl?.trim() ||
+      (typeof diskCfg.alert_webhook_url === "string" && diskCfg.alert_webhook_url.trim()
+        ? diskCfg.alert_webhook_url.trim()
+        : undefined)
+
+    const pluginRegistryUrl =
+      this.overrides.pluginRegistryUrl?.trim() ||
+      (typeof diskCfg.plugin_registry_url === "string" && diskCfg.plugin_registry_url.trim()
+        ? diskCfg.plugin_registry_url.trim()
+        : undefined)
 
     this.config = {
       host: this.overrides.host?.trim() || diskCfg.host || "127.0.0.1",
@@ -72,6 +124,19 @@ export class AuthController {
         typeof diskCfg.session_ttl_hours === "number" && diskCfg.session_ttl_hours > 0
           ? diskCfg.session_ttl_hours
           : 168,
+      trust_proxy:
+        typeof this.overrides.trustProxy === "boolean"
+          ? this.overrides.trustProxy
+          : Boolean(diskCfg.trust_proxy),
+      ...(publicUrl ? { public_url: publicUrl } : {}),
+      auto_restart:
+        typeof this.overrides.autoRestart === "boolean"
+          ? this.overrides.autoRestart
+          : typeof diskCfg.auto_restart === "boolean"
+            ? diskCfg.auto_restart
+            : false,
+      ...(alertWebhookUrl ? { alert_webhook_url: alertWebhookUrl } : {}),
+      ...(pluginRegistryUrl ? { plugin_registry_url: pluginRegistryUrl } : {}),
     }
 
     const mergedToSave: Record<string, unknown> = {
@@ -79,7 +144,61 @@ export class AuthController {
       ...this.config,
     }
     await writeYamlAtomicPreservingComments(this.configPath, mergedToSave)
+    this.loadSessions()
     return this.config
+  }
+
+  private loadSessions(): void {
+    this.sessions.clear()
+    if (!fss.existsSync(this.sessionsPath)) return
+    let pruned = false
+    try {
+      const raw = fss.readFileSync(this.sessionsPath, "utf8")
+      const parsed = JSON.parse(raw) as Partial<PersistedSessionsFile>
+      const records = parsed?.sessions
+      if (!records || typeof records !== "object") return
+      const now = Date.now()
+      for (const [hash, rec] of Object.entries(records)) {
+        if (
+          typeof hash === "string" &&
+          hash.length === 64 &&
+          rec &&
+          typeof rec.expiresAt === "number" &&
+          typeof rec.createdAt === "number"
+        ) {
+          if (now < rec.expiresAt) {
+            this.sessions.set(hash, {
+              createdAt: rec.createdAt,
+              expiresAt: rec.expiresAt,
+              ip: typeof rec.ip === "string" ? rec.ip : "unknown",
+            })
+          } else {
+            pruned = true
+          }
+        } else {
+          pruned = true
+        }
+      }
+    } catch {
+      return
+    }
+    if (pruned) this.persistSessions()
+  }
+
+  private persistSessions(): void {
+    const now = Date.now()
+    const sessions: Record<string, SessionRecord> = {}
+    for (const [hash, rec] of this.sessions.entries()) {
+      if (now < rec.expiresAt) {
+        sessions[hash] = rec
+      } else {
+        this.sessions.delete(hash)
+      }
+    }
+    const payload: PersistedSessionsFile = { version: 1, sessions }
+    try {
+      writeFileAtomicSync(this.sessionsPath, `${JSON.stringify(payload, null, 2)}\n`, 0o600)
+    } catch {}
   }
 
   verifyToken(candidate: string | undefined | null): boolean {
@@ -87,6 +206,31 @@ export class AuthController {
     const a = crypto.createHash("sha256").update(candidate).digest()
     const b = crypto.createHash("sha256").update(this.config.access_token).digest()
     return crypto.timingSafeEqual(a, b)
+  }
+
+  async rotateToken(newToken?: string): Promise<{ token: string; revokedCount: number }> {
+    const trimmed = typeof newToken === "string" ? newToken.trim() : ""
+    if (trimmed && trimmed.length < 8) {
+      throw Error("自定义访问密钥长度至少为 8 位")
+    }
+    const nextToken = trimmed || crypto.randomBytes(32).toString("base64url")
+    const revokedCount = this.sessions.size
+    this.config.access_token = nextToken
+    this.sessions.clear()
+    this.persistSessions()
+
+    let diskCfg: Record<string, unknown> = {}
+    if (fss.existsSync(this.configPath)) {
+      try {
+        const parsed = YAML.parse(await fs.readFile(this.configPath, "utf8"))
+        if (parsed && typeof parsed === "object") diskCfg = parsed
+      } catch {}
+    }
+    await writeYamlAtomicPreservingComments(this.configPath, {
+      ...diskCfg,
+      ...this.config,
+    })
+    return { token: nextToken, revokedCount }
   }
 
   checkRateLimit(ip: string): boolean {
@@ -114,24 +258,30 @@ export class AuthController {
     const sid = crypto.randomBytes(32).toString("base64url")
     const maxAgeSec = Math.floor(this.config.session_ttl_hours * 3600)
     const now = Date.now()
-    this.sessions.set(sid, {
+    this.sessions.set(hashSessionId(sid), {
       createdAt: now,
       expiresAt: now + maxAgeSec * 1000,
       ip,
     })
+    this.persistSessions()
     return { sid, maxAgeSec }
   }
 
   revokeSession(sid: string | undefined) {
-    if (sid) this.sessions.delete(sid)
+    if (sid) {
+      this.sessions.delete(hashSessionId(sid))
+      this.persistSessions()
+    }
   }
 
   verifySessionId(sid: string | undefined): boolean {
     if (!sid) return false
-    const rec = this.sessions.get(sid)
+    const hash = hashSessionId(sid)
+    const rec = this.sessions.get(hash)
     if (!rec) return false
     if (Date.now() >= rec.expiresAt) {
-      this.sessions.delete(sid)
+      this.sessions.delete(hash)
+      this.persistSessions()
       return false
     }
     return true
@@ -158,6 +308,12 @@ export class AuthController {
       return this.verifyToken(auth.slice(7).trim())
     }
     return false
+  }
+
+  isSecureRequest(headers: { xForwardedProto?: string }): boolean {
+    if (!this.config.trust_proxy) return false
+    const proto = headers.xForwardedProto?.split(",")[0]?.trim().toLowerCase()
+    return proto === "https"
   }
 
   buildSetCookieHeader(sid: string, maxAgeSec: number, isHttps = false): string {
@@ -196,6 +352,12 @@ export class AuthController {
     }
 
     if (this.config.allowed_origins.includes(origin)) return true
+    if (this.config.public_url) {
+      try {
+        if (new URL(this.config.public_url).origin === originUrl.origin) return true
+      } catch {}
+    }
+
     const hostHeader = req.headers.host
     if (hostHeader && originUrl.host === hostHeader) return true
 

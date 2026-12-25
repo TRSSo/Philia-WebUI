@@ -48,6 +48,14 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard
   { id: "plugins", label: "插件管理", icon: Puzzle },
 ]
 
+const MOBILE_NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard }> = [
+  { id: "overview", label: "概览", icon: LayoutDashboard },
+  { id: "config", label: "配置", icon: FileSliders },
+  { id: "topology", label: "拓扑", icon: Network },
+  { id: "tty", label: "终端", icon: MessageSquareCode },
+  { id: "plugins", label: "插件", icon: Puzzle },
+]
+
 function formatRssMb(bytes?: number): string | null {
   if (typeof bytes !== "number" || bytes <= 0) return null
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
@@ -70,6 +78,7 @@ export function App() {
   const setMobileSidebarOpen = useUiStore(s => s.setMobileSidebarOpen)
   const setProjects = useUiStore(s => s.setProjects)
   const pushToast = useUiStore(s => s.pushToast)
+  const [tokenModalOpen, setTokenModalOpen] = useState(false)
 
   useEffect(() => {
     setOnUnauthorized(() => {
@@ -104,7 +113,7 @@ export function App() {
 
   if (authenticated === null) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-zinc-50 dark:bg-zinc-950 text-zinc-500 text-sm">
+      <div className="min-h-dvh flex items-center justify-center bg-zinc-50 dark:bg-zinc-950 text-zinc-500 text-sm">
         正在验证控制台会话...
       </div>
     )
@@ -120,7 +129,7 @@ export function App() {
   }
 
   return (
-    <div className="min-h-screen flex bg-zinc-100/70 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100">
+    <div className="min-h-dvh flex bg-zinc-100/70 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100">
       {mobileSidebarOpen && (
         <div
           onClick={() => setMobileSidebarOpen(false)}
@@ -229,12 +238,21 @@ export function App() {
               onClick={() => setNoticeDrawerOpen(true)}
             >
               <Bell className="w-3.5 h-3.5" />
-              <span>通知</span>
+              <span className="hidden sm:inline">通知</span>
               {notices.length > 0 && (
                 <span className="px-1.5 py-0.2 rounded-full bg-amber-500 text-zinc-950 text-[11px] font-bold">
                   {notices.length}
                 </span>
               )}
+            </Button>
+
+            <Button
+              size="sm"
+              variant="ghost"
+              title="轮换访问密钥"
+              onClick={() => setTokenModalOpen(true)}
+            >
+              <KeyRound className="w-4 h-4" />
             </Button>
 
             <Button size="sm" variant="ghost" onClick={toggleTheme} title="切换主题">
@@ -257,7 +275,7 @@ export function App() {
           </div>
         </header>
 
-        <main className="flex-1 p-4 lg:p-6 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 p-4 pb-24 lg:p-6 lg:pb-6 max-w-[1440px] w-full mx-auto">
           {activeTab === "overview" && <OverviewDashboard />}
           {activeTab === "config" && <ConfigWorkspace />}
           {activeTab === "topology" && <TopologyView />}
@@ -267,11 +285,113 @@ export function App() {
         </main>
       </div>
 
+      {/* Mobile bottom thumb navigation bar */}
+      <nav
+        aria-label="移动端底部导航"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-zinc-200 dark:border-zinc-800 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)]"
+      >
+        <div className="grid grid-cols-5 h-14">
+          {MOBILE_NAV_ITEMS.map(item => {
+            const Icon = item.icon
+            const active = activeTab === item.id
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition cursor-pointer ${
+                  active
+                    ? "text-indigo-600 dark:text-indigo-400"
+                    : "text-zinc-500 dark:text-zinc-400"
+                }`}
+              >
+                <Icon className="w-4.5 h-4.5" />
+                <span>{item.label}</span>
+              </button>
+            )
+          })}
+        </div>
+      </nav>
+
+      {tokenModalOpen && <RotateTokenModal onClose={() => setTokenModalOpen(false)} />}
       <CreateProjectModal />
       <NoticeCenterOverlay />
       <PacketSnifferDrawer />
       <CommandPalette />
       <ToastViewport />
+    </div>
+  )
+}
+
+function RotateTokenModal({ onClose }: { onClose: () => void }) {
+  const pushToast = useUiStore(s => s.pushToast)
+  const [customToken, setCustomToken] = useState("")
+  const [rotatedToken, setRotatedToken] = useState<string | null>(null)
+
+  const rotateMutation = useMutation({
+    mutationFn: () => api.rotateToken(customToken.trim() || undefined),
+    onSuccess: res => {
+      setRotatedToken(res.token)
+      setCustomToken("")
+      pushToast({
+        tone: "success",
+        title: "访问密钥已更新",
+        detail: `已吊销 ${res.revokedSessions} 个旧会话，当前设备已自动续签`,
+      })
+    },
+    onError: err => {
+      pushToast({ tone: "error", title: "密钥轮换失败", detail: (err as Error).message })
+    },
+  })
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+      <Card className="w-full max-w-md p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-indigo-500" />
+            轮换访问密钥 (Access Token)
+          </h2>
+          <Button size="xs" variant="ghost" onClick={onClose}>
+            关闭
+          </Button>
+        </div>
+
+        <p className="text-xs text-zinc-500 dark:text-zinc-400">
+          留空将自动生成新的高强度随机密钥；填写自定义密钥时长度需不少于 8
+          位。更新后其他设备的登录会话将被立即吊销。
+        </p>
+
+        <Input
+          type="password"
+          placeholder="自定义新密钥 (留空则随机生成)..."
+          value={customToken}
+          onChange={e => setCustomToken(e.target.value)}
+        />
+
+        {rotatedToken && (
+          <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 space-y-1.5">
+            <div className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
+              新密钥已生效（请妥善保存）：
+            </div>
+            <code className="block text-xs font-mono break-all select-all">{rotatedToken}</code>
+          </div>
+        )}
+
+        <div className="flex justify-end gap-2">
+          <Button size="sm" variant="outline" onClick={onClose}>
+            取消
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            loading={rotateMutation.isPending}
+            onClick={() => rotateMutation.mutate()}
+          >
+            立即更新密钥
+          </Button>
+        </div>
+      </Card>
     </div>
   )
 }

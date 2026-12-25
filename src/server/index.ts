@@ -27,6 +27,12 @@ export interface StartWebUiOptions {
   staticDir?: string
   configPath?: string
   selfProjectKey?: string
+  trustProxy?: boolean
+  publicUrl?: string
+  autoRestart?: boolean
+  alertWebhookUrl?: string
+  pluginRegistryUrl?: string
+  restartBaseDelayMs?: number
 }
 
 export interface WebUiServerHandle {
@@ -47,11 +53,15 @@ const MIME_MAP: Record<string, string> = {
   ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml",
   ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".png": "image/png",
   ".webp": "image/webp",
   ".ico": "image/x-icon",
   ".woff2": "font/woff2",
 }
+
+const PWA_ICON_SVG =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E%3Crect width='192' height='192' rx='40' fill='%234f46e5'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' font-family='system-ui,sans-serif' font-size='108' font-weight='700' fill='%23ffffff'%3EP%3C/text%3E%3C/svg%3E"
 
 function parseKindParam(raw: string): ProjectKind {
   const lower = raw.toLowerCase()
@@ -69,11 +79,20 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     port: opts.port,
     token: opts.token,
     configPath: opts.configPath,
+    trustProxy: opts.trustProxy,
+    publicUrl: opts.publicUrl,
+    autoRestart: opts.autoRestart,
+    alertWebhookUrl: opts.alertWebhookUrl,
+    pluginRegistryUrl: opts.pluginRegistryUrl,
   })
   const serverCfg = await auth.init()
 
   const coordinator = new WorkspaceCoordinator(workspaceRoot, {
     selfProjectKey: opts.selfProjectKey,
+    autoRestart: serverCfg.auto_restart,
+    alertWebhookUrl: serverCfg.alert_webhook_url,
+    pluginRegistryUrl: serverCfg.plugin_registry_url,
+    restartBaseDelayMs: opts.restartBaseDelayMs,
   })
   await coordinator.init()
 
@@ -81,6 +100,36 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
 
   app.onError((err, c) => {
     return c.json({ ok: false, error: err.message || "Internal Server Error" }, 400)
+  })
+
+  // PWA Web App Manifest
+  app.get("/manifest.webmanifest", _c => {
+    const manifest = {
+      name: "Philia WebUI",
+      short_name: "Philia",
+      description: "Philia 通用聊天应用框架可视化管理控制台",
+      start_url: "/",
+      scope: "/",
+      display: "standalone",
+      orientation: "any",
+      background_color: "#09090b",
+      theme_color: "#4f46e5",
+      icons: [
+        {
+          src: PWA_ICON_SVG,
+          sizes: "192x192",
+          type: "image/svg+xml",
+          purpose: "any maskable",
+        },
+      ],
+    }
+    return new Response(JSON.stringify(manifest, null, 2), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/manifest+json; charset=utf-8",
+        "Cache-Control": "no-cache",
+      },
+    })
   })
 
   // Magic login URL exchange: GET /?token=... -> mint HttpOnly cookie and 302 strip token from URL
@@ -95,7 +144,9 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
         if (auth.verifyToken(urlToken)) {
           auth.clearFailures(ip)
           const { sid, maxAgeSec } = auth.createSession(ip)
-          const isHttps = c.req.header("x-forwarded-proto") === "https"
+          const isHttps = auth.isSecureRequest({
+            xForwardedProto: c.req.header("x-forwarded-proto"),
+          })
           c.header("Set-Cookie", auth.buildSetCookieHeader(sid, maxAgeSec, isHttps))
           return c.redirect("/", 302)
         }
@@ -126,7 +177,9 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     }
     auth.clearFailures(ip)
     const { sid, maxAgeSec } = auth.createSession(ip)
-    const isHttps = c.req.header("x-forwarded-proto") === "https"
+    const isHttps = auth.isSecureRequest({
+      xForwardedProto: c.req.header("x-forwarded-proto"),
+    })
     c.header("Set-Cookie", auth.buildSetCookieHeader(sid, maxAgeSec, isHttps))
     return c.json({ ok: true, authenticated: true })
   })
@@ -136,6 +189,23 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     auth.revokeSession(cookies.philia_webui_sid)
     c.header("Set-Cookie", auth.buildClearCookieHeader())
     return c.json({ ok: true })
+  })
+
+  app.post("/api/v1/auth/rotate-token", async c => {
+    const authed = auth.isAuthenticatedRequest({
+      cookie: c.req.header("cookie"),
+      authorization: c.req.header("authorization"),
+    })
+    if (!authed) return c.json({ ok: false, error: "Unauthorized" }, 401)
+    const body = await c.req.json<{ newToken?: string }>().catch(() => ({ newToken: undefined }))
+    const { token, revokedCount } = await auth.rotateToken(body.newToken)
+    const ip = c.req.header("x-real-ip") ?? "local"
+    const { sid, maxAgeSec } = auth.createSession(ip)
+    const isHttps = auth.isSecureRequest({
+      xForwardedProto: c.req.header("x-forwarded-proto"),
+    })
+    c.header("Set-Cookie", auth.buildSetCookieHeader(sid, maxAgeSec, isHttps))
+    return c.json({ ok: true, token, revokedSessions: revokedCount })
   })
 
   // Protect all other /api/v1/* endpoints
@@ -353,7 +423,11 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
   })
 
   app.get("/api/v1/plugins/market", async c => {
-    const catalog = await coordinator.listPluginMarket()
+    const runtimeParam = c.req.query("runtime")?.toLowerCase()
+    const runtime =
+      runtimeParam === "typescript" || runtimeParam === "rust" ? runtimeParam : undefined
+    const q = c.req.query("q")?.trim() || undefined
+    const catalog = await coordinator.listPluginMarket({ runtime, q })
     return c.json({ ok: true, catalog })
   })
 

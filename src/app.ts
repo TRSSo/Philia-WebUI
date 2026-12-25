@@ -13,6 +13,11 @@ export interface WebUiPluginProjectConfig {
   access_token?: string
   allowed_origins?: string[]
   session_ttl_hours?: number
+  trust_proxy?: boolean
+  public_url?: string
+  auto_restart?: boolean
+  alert_webhook_url?: string
+  plugin_registry_url?: string
   logger?: { level?: string }
   manager?: Record<string, unknown>
   philia?: Record<string, unknown>
@@ -143,6 +148,62 @@ export class Project {
             order: 12,
           },
         },
+        trust_proxy: {
+          type: "boolean",
+          default: false,
+          title: "信任反向代理头",
+          description: "启用后才信任 x-forwarded-proto 设置 HTTPS Secure Cookie",
+          "x-philia": {
+            title: "信任反向代理 (x-forwarded-proto)",
+            widget: "checkbox",
+            order: 13,
+          },
+        },
+        public_url: {
+          type: "string",
+          title: "公网访问地址",
+          description: "可选，用于反向代理场景自动放行 WebSocket Origin 校验",
+          "x-philia": {
+            title: "公网访问地址 (可选)",
+            widget: "text",
+            omitIfEmpty: true,
+            order: 14,
+          },
+        },
+        auto_restart: {
+          type: "boolean",
+          default: false,
+          title: "异常掉线自动拉起",
+          description: "受管实例意外断开 Manager 连接时指数退避重启（120s 内超过 5 次触发熔断）",
+          "x-philia": {
+            title: "异常崩溃自动重启守护",
+            widget: "checkbox",
+            order: 15,
+          },
+        },
+        alert_webhook_url: {
+          type: "string",
+          title: "告警 Webhook URL",
+          description: "支持通用 JSON POST 或 Bark 推送地址，用于崩溃熔断与紧急扫码/滑块通知",
+          "x-philia": {
+            title: "告警 Webhook 地址 (可选)",
+            widget: "text",
+            secret: true,
+            omitIfEmpty: true,
+            order: 16,
+          },
+        },
+        plugin_registry_url: {
+          type: "string",
+          title: "远程插件市场索引 URL",
+          description: "可选，拉取远程 JSON 插件目录并与内置官方精选市场合并",
+          "x-philia": {
+            title: "远程插件市场索引 URL (可选)",
+            widget: "text",
+            omitIfEmpty: true,
+            order: 17,
+          },
+        },
       },
     }
   }
@@ -201,6 +262,11 @@ export class Project {
       token: this.config.access_token,
       configPath: hasLocalCfg ? localCfgFile : undefined,
       selfProjectKey,
+      trustProxy: this.config.trust_proxy,
+      publicUrl: this.config.public_url,
+      autoRestart: this.config.auto_restart,
+      alertWebhookUrl: this.config.alert_webhook_url,
+      pluginRegistryUrl: this.config.plugin_registry_url,
     })
 
     const logInfo = this.logger?.info ? this.logger.info.bind(this.logger) : console.log
