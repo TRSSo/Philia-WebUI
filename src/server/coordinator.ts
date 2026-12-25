@@ -34,18 +34,23 @@ import type {
   SchemaBundleDto,
   SubPluginInfoDto,
   TopologyEdgeDto,
+  TopologyEdgeLiveStatus,
   TopologyGraphDto,
   TopologyNodeDto,
   TtyMessageBubbleDto,
+  TtyModeConfig,
+  TtyPeerDto,
   TtyPendingRequestDto,
   TtySegmentInput,
   TtySimulateEventInput,
   TtyStateDto,
+  TtyTargetOptionDto,
   WorkspaceBackupBundleDto,
   WorkspaceBackupEntryDto,
   WsServerFrame,
 } from "../shared/types.js"
 import {
+  computeOverlongUdsCandidates,
   connectManagerRpc,
   type HostPhiliaModules,
   type ManagerRpcConnection,
@@ -115,6 +120,77 @@ interface ManagedProjectRuntime {
   mutex: Promise<unknown>
 }
 
+function normalizeLoopbackHost(host: string): string {
+  const clean = host
+    .trim()
+    .replace(/^\[|\]$/g, "")
+    .toLowerCase()
+  if (!clean || clean === "0.0.0.0" || clean === "::" || clean === "::1" || clean === "localhost") {
+    return "127.0.0.1"
+  }
+  return clean
+}
+
+function stripLocalRpcPrefix(raw: string): string {
+  let s = raw.trim()
+  if (s.startsWith("\0")) s = s.slice(1)
+  if (s.startsWith("unix://")) s = s.slice(7)
+  else if (s.startsWith("file://")) {
+    try {
+      const u = new URL(s)
+      s = decodeURIComponent(u.pathname)
+      if (/^\/[A-Za-z]:[\\/]/.test(s)) s = s.slice(1)
+    } catch {
+      s = s.slice(7)
+    }
+  } else if (s.startsWith("\\\\?\\pipe\\") || s.startsWith("\\\\.\\pipe\\")) {
+    s = s.slice(9)
+  }
+  return s
+}
+
+function parseWsOrHttpEndpoint(
+  rawVal: unknown,
+  defaultScheme: "ws" | "http" = "ws",
+): { display: string; tokens: string[]; port?: number } | null {
+  if (typeof rawVal === "number" && Number.isInteger(rawVal) && rawVal >= 0 && rawVal <= 65535) {
+    const base = `${defaultScheme}://127.0.0.1:${rawVal}`
+    return { display: base, tokens: [base, `${defaultScheme}-port:${rawVal}`], port: rawVal }
+  }
+  if (typeof rawVal !== "string" || !rawVal.trim()) return null
+  const s = rawVal.trim()
+  if (/^\d+$/.test(s)) {
+    const p = Number(s)
+    const base = `${defaultScheme}://127.0.0.1:${p}`
+    return { display: base, tokens: [base, `${defaultScheme}-port:${p}`], port: p }
+  }
+  const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s) ? s : `${defaultScheme}://${s}`
+  try {
+    const u = new URL(withScheme)
+    const scheme = u.protocol === "wss:" || u.protocol === "https:" ? defaultScheme : defaultScheme
+    const host = normalizeLoopbackHost(u.hostname)
+    const port = u.port
+      ? Number(u.port)
+      : u.protocol === "wss:" || u.protocol === "https:"
+        ? 443
+        : 80
+    const cleanPath = u.pathname.replace(/\/+$/, "")
+    const canonical = `${scheme}://${host}:${port}${cleanPath}`
+    const tokens = [canonical]
+    if (!cleanPath && host === "127.0.0.1") {
+      tokens.push(`${defaultScheme}-port:${port}`)
+    }
+    return { display: canonical, tokens, port }
+  } catch {
+    return null
+  }
+}
+
+function isNonRpcServiceConfig(typeName: string, cfg: Record<string, any>): boolean {
+  if (cfg?.philia && typeof cfg.philia === "object") return false
+  return typeName.toLowerCase() === "philia-webui"
+}
+
 export class WorkspaceCoordinator {
   readonly bootId = ulid()
   hostMods: HostPhiliaModules | null = null
@@ -127,14 +203,29 @@ export class WorkspaceCoordinator {
   private pollTimer?: NodeJS.Timeout
   private zstdActiveCount = 0
 
+  readonly selfProjectKey?: string
+
   // Embedded Web TTY Sandbox state
   private ttyImpl: any = null
+  private ttyInstanceId = ulid()
   private ttyMessages: TtyMessageBubbleDto[] = []
   private ttyPendingRequests: TtyPendingRequestDto[] = []
   private ttyRunning = false
   private ttyListenPath = ""
+  private ttyWsPort?: number
+  private ttyRole: "Server" | "Client" = "Server"
+  private ttyTransport: "Socket" | "WebSocket" = "Socket"
+  private ttyTargetKey?: string
+  private ttyTargetEndpoint?: string
+  private ttyLastError?: string
+  private ttyLastOpenCount = 0
 
-  constructor(public workspaceRoot: string) {}
+  constructor(
+    public workspaceRoot: string,
+    opts?: { selfProjectKey?: string },
+  ) {
+    this.selfProjectKey = opts?.selfProjectKey
+  }
 
   async init() {
     this.hostMods = await tryLoadHostPhilia(this.workspaceRoot)
@@ -146,6 +237,13 @@ export class WorkspaceCoordinator {
       this.syncAllProjects()
         .then(projects => this.emit({ type: "projects_updated", projects }))
         .catch(() => {})
+      if (this.ttyRunning) {
+        const curOpen = this.countOpenTtyClients()
+        if (curOpen !== this.ttyLastOpenCount) {
+          this.ttyLastOpenCount = curOpen
+          this.emit({ type: "tty_updated", tty: this.getTtyState() })
+        }
+      }
     }, 3000)
     this.pollTimer.unref?.()
   }
@@ -245,6 +343,7 @@ export class WorkspaceCoordinator {
       conn.onClose(() => {
         if (rec.conn === conn) {
           rec.conn = undefined
+          rec.activeConfigHash = undefined
           rec.followingRpc = false
           rec.followingPacketsRpc = false
           rec.latestMetrics = undefined
@@ -568,6 +667,11 @@ export class WorkspaceCoordinator {
           ? String(rpcPath)
           : cfg.philia?.name
 
+      const isSelf = Boolean(
+        (this.selfProjectKey && rec.key === this.selfProjectKey) ||
+          (typeName.toLowerCase() === "philia-webui" && metrics?.pid === process.pid),
+      )
+
       items.push({
         id: String(cfg.id ?? rec.key),
         kind: rec.kind,
@@ -580,6 +684,7 @@ export class WorkspaceCoordinator {
         rpcRole: cfg.philia?.role,
         rpcTarget,
         dirtyConfig: dirty,
+        ...(isSelf ? { isSelf: true } : {}),
         ...(rec.lastError ? { lastError: rec.lastError } : {}),
         ...(metrics ? { metrics } : {}),
       })
@@ -682,7 +787,12 @@ export class WorkspaceCoordinator {
       }
     }
 
-    if (this.ttyRunning && this.ttyListenPath) {
+    if (
+      this.ttyRunning &&
+      this.ttyRole === "Server" &&
+      this.ttyTransport === "Socket" &&
+      this.ttyListenPath
+    ) {
       implServers.unshift({
         value: `file://${this.ttyListenPath}`,
         label: "WebTTY 调试沙盒 (内置虚拟实现端)",
@@ -798,20 +908,29 @@ export class WorkspaceCoordinator {
     const localPlugin = await this.findLocalPluginManifest(opts.typeName)
     const pluginInfo = this.hostMods?.ProjectRegistry?.getPluginInfo?.(opts.typeName)
     const isExternalPlugin = Boolean(pluginInfo || localPlugin)
+    const { schema } = await this.getSchemaForType(opts.kind, opts.typeName)
+    const schemaHasPhilia = Boolean(
+      (schema?.properties as Record<string, unknown> | undefined)?.philia,
+    )
+    const shouldIncludePhilia = Boolean(schemaHasPhilia || opts.config.philia)
 
     const draft: Record<string, any> = {
       ...opts.config,
       id: opts.config.id || ulid(),
       name: opts.config.name || opts.typeName,
       ...(isExternalPlugin && !opts.config.plugin ? { plugin: opts.typeName } : {}),
-      philia: {
-        name: "Philia",
-        ...opts.config.philia,
-        opts: {
-          ...opts.config.philia?.opts,
-          meta: { id: ulid(), ...opts.config.philia?.opts?.meta },
-        },
-      },
+      ...(shouldIncludePhilia
+        ? {
+            philia: {
+              name: "Philia",
+              ...opts.config.philia,
+              opts: {
+                ...opts.config.philia?.opts,
+                meta: { id: ulid(), ...opts.config.philia?.opts?.meta },
+              },
+            },
+          }
+        : {}),
     }
 
     if (
@@ -917,61 +1036,75 @@ export class WorkspaceCoordinator {
     })
   }
 
+  private assertNotSelfHostedTarget(rec: ManagedProjectRuntime, actionLabel: string) {
+    if (
+      (this.selfProjectKey && rec.key === this.selfProjectKey) ||
+      rec.latestMetrics?.pid === process.pid
+    ) {
+      throw Error(
+        `当前实例 (${rec.key}) 正在承载本次 WebUI 控制台会话，无法在页面内直接${actionLabel}，请在宿主 TUI 或终端执行`,
+      )
+    }
+  }
+
   async startProject(kind: ProjectKind, instanceName: string): Promise<void> {
     const rec = this.ensureRuntimeRecord(kind, instanceName)
     return this.runWithProjectLock(rec, async () => {
-      if (await this.attachManagerSocketIfRunning(rec)) return
-
-      const cfg = await this.readRawConfigObj(rec.dir)
-      if (!cfg) throw Error("未找到有效的 config.yml")
-
-      const typeName = String(cfg.plugin ?? cfg.name ?? instanceName)
-      const plugin = this.hostMods?.ProjectRegistry?.getPluginInfo?.(typeName)
-      if (plugin && !plugin.built && this.hostMods?.ProjectRegistry?.buildPlugin) {
-        await this.hostMods.ProjectRegistry.buildPlugin(plugin)
-      }
-
-      rec.transientState = "STARTING"
-      rec.lastError = undefined
-      await this.broadcastProjectsSnapshot()
-
-      const runEntry = await this.resolvePhiliaRunCommand(rec.dir, typeName)
-      const child = child_process.spawn(runEntry.cmd, runEntry.args, {
-        cwd: runEntry.cwd ?? this.workspaceRoot,
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      })
-
-      let errTail = ""
-      child.stderr?.on("data", chunk => {
-        errTail = (errTail + String(chunk)).slice(-1500)
-      })
-
-      for (let i = 0; i < 30; i++) {
-        await delay(300)
-        if (child.exitCode !== null) break
-        if (await this.attachManagerSocketIfRunning(rec)) {
-          await rec.conn?.call("closeConsole").catch(() => {})
-          child.stdout?.destroy()
-          child.stderr?.destroy()
-          child.unref()
-          rec.activeConfigHash = computeConfigHash(cfg)
-          rec.transientState = undefined
-          await this.broadcastProjectsSnapshot()
-          return
-        }
-      }
-
-      try {
-        child.kill("SIGKILL")
-      } catch {}
-      rec.transientState = "ERROR"
-      rec.lastError =
-        errTail.trim() || `启动超时或进程提前退出 (code=${child.exitCode ?? "timeout"})`
-      await this.broadcastProjectsSnapshot()
-      throw Error(rec.lastError)
+      await this.startProjectUnlocked(rec)
     })
+  }
+
+  private async startProjectUnlocked(rec: ManagedProjectRuntime): Promise<void> {
+    if (await this.attachManagerSocketIfRunning(rec)) return
+
+    const cfg = await this.readRawConfigObj(rec.dir)
+    if (!cfg) throw Error("未找到有效的 config.yml")
+
+    const typeName = String(cfg.plugin ?? cfg.name ?? rec.instanceName)
+    const plugin = this.hostMods?.ProjectRegistry?.getPluginInfo?.(typeName)
+    if (plugin && !plugin.built && this.hostMods?.ProjectRegistry?.buildPlugin) {
+      await this.hostMods.ProjectRegistry.buildPlugin(plugin)
+    }
+
+    rec.transientState = "STARTING"
+    rec.lastError = undefined
+    await this.broadcastProjectsSnapshot()
+
+    const runEntry = await this.resolvePhiliaRunCommand(rec.dir, typeName)
+    const child = child_process.spawn(runEntry.cmd, runEntry.args, {
+      cwd: runEntry.cwd ?? this.workspaceRoot,
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    })
+
+    let errTail = ""
+    child.stderr?.on("data", chunk => {
+      errTail = (errTail + String(chunk)).slice(-1500)
+    })
+
+    for (let i = 0; i < 30; i++) {
+      await delay(300)
+      if (child.exitCode !== null) break
+      if (await this.attachManagerSocketIfRunning(rec)) {
+        await rec.conn?.call("closeConsole").catch(() => {})
+        child.stdout?.destroy()
+        child.stderr?.destroy()
+        child.unref()
+        rec.activeConfigHash = computeConfigHash(cfg)
+        rec.transientState = undefined
+        await this.broadcastProjectsSnapshot()
+        return
+      }
+    }
+
+    try {
+      child.kill("SIGKILL")
+    } catch {}
+    rec.transientState = "ERROR"
+    rec.lastError = errTail.trim() || `启动超时或进程提前退出 (code=${child.exitCode ?? "timeout"})`
+    await this.broadcastProjectsSnapshot()
+    throw Error(rec.lastError)
   }
 
   private async resolvePhiliaRunCommand(
@@ -1011,6 +1144,7 @@ export class WorkspaceCoordinator {
 
   async stopProject(kind: ProjectKind, instanceName: string): Promise<void> {
     const rec = this.ensureRuntimeRecord(kind, instanceName)
+    this.assertNotSelfHostedTarget(rec, "停止")
     return this.runWithProjectLock(rec, async () => {
       await this.stopProjectUnlocked(rec)
     })
@@ -1022,6 +1156,7 @@ export class WorkspaceCoordinator {
       await this.broadcastProjectsSnapshot()
       return
     }
+    this.assertNotSelfHostedTarget(rec, "停止")
     rec.transientState = "STOPPING"
     await this.broadcastProjectsSnapshot()
 
@@ -1033,6 +1168,7 @@ export class WorkspaceCoordinator {
     await closed
     await rec.conn?.close().catch(() => {})
     rec.conn = undefined
+    rec.activeConfigHash = undefined
     rec.followingRpc = false
     rec.followingPacketsRpc = false
     rec.latestMetrics = undefined
@@ -1043,6 +1179,7 @@ export class WorkspaceCoordinator {
 
   async restartProject(kind: ProjectKind, instanceName: string): Promise<void> {
     const rec = this.ensureRuntimeRecord(kind, instanceName)
+    this.assertNotSelfHostedTarget(rec, "重启")
     return this.runWithProjectLock(rec, async () => {
       const cfg = await this.readRawConfigObj(rec.dir)
       if (!cfg) throw Error("未找到有效的 config.yml")
@@ -1057,15 +1194,15 @@ export class WorkspaceCoordinator {
       rec.transientState = "RESTARTING"
       await this.broadcastProjectsSnapshot()
       await this.stopProjectUnlocked(rec)
-    }).then(() => this.startProject(kind, instanceName))
+      await this.startProjectUnlocked(rec)
+    })
   }
 
   async deleteProject(kind: ProjectKind, instanceName: string): Promise<void> {
     const rec = this.ensureRuntimeRecord(kind, instanceName)
+    this.assertNotSelfHostedTarget(rec, "删除")
     await this.runWithProjectLock(rec, async () => {
-      if (rec.conn?.open) {
-        await this.stopProjectUnlocked(rec)
-      }
+      await this.stopProjectUnlocked(rec)
       await fs.rm(rec.dir, { recursive: true, force: true })
       this.runtimes.delete(rec.key)
     })
@@ -1354,6 +1491,169 @@ export class WorkspaceCoordinator {
 
   // ==================== Bipartite Impl <-> App Topology ====================
 
+  private buildServerEndpointInfo(
+    projectKey: string,
+    projectDir: string,
+    philiaCfg: Record<string, any> | undefined,
+  ): {
+    rpcType: "Socket" | "WebSocket" | "Http"
+    rpcRole: "Server" | "Client"
+    display: string
+    tokens: Set<string>
+    wsPort?: number
+  } {
+    const rawType = String(philiaCfg?.type ?? "Socket")
+    const rpcType: "Socket" | "WebSocket" | "Http" =
+      rawType === "WebSocket" ? "WebSocket" : rawType === "Http" ? "Http" : "Socket"
+    const rpcRole: "Server" | "Client" = philiaCfg?.role === "Client" ? "Client" : "Server"
+    const tokens = new Set<string>()
+
+    if (rpcRole === "Client") {
+      return { rpcType, rpcRole, display: "客户端主动连接", tokens }
+    }
+
+    if (rpcType === "WebSocket" || rpcType === "Http") {
+      const scheme = rpcType === "Http" ? "http" : "ws"
+      const parsed = parseWsOrHttpEndpoint(philiaCfg?.path, scheme)
+      if (parsed) {
+        for (const t of parsed.tokens) tokens.add(t)
+        return { rpcType, rpcRole, display: parsed.display, tokens, wsPort: parsed.port }
+      }
+      return { rpcType, rpcRole, display: `${scheme}://127.0.0.1`, tokens }
+    }
+
+    // Socket Server
+    const rawPath = philiaCfg?.path
+    if (typeof rawPath === "number" && Number.isInteger(rawPath)) {
+      const tcp = `tcp://127.0.0.1:${rawPath}`
+      tokens.add(tcp)
+      return { rpcType, rpcRole, display: tcp, tokens }
+    }
+    if (typeof rawPath === "string" && rawPath.trim().startsWith("tcp://")) {
+      try {
+        const u = new URL(rawPath.trim())
+        const tcp = `tcp://${normalizeLoopbackHost(u.hostname)}:${u.port}`
+        tokens.add(tcp)
+        return { rpcType, rpcRole, display: tcp, tokens }
+      } catch {}
+    }
+
+    const rpcName = String(philiaCfg?.name || "Philia")
+    const defaultSockAbs = Path.resolve(projectDir, rpcName)
+    let resolvedSockAbs = defaultSockAbs
+    if (typeof rawPath === "string" && rawPath.trim()) {
+      const stripped = stripLocalRpcPrefix(rawPath)
+      resolvedSockAbs = Path.isAbsolute(stripped)
+        ? Path.resolve(stripped)
+        : Path.resolve(projectDir, stripped)
+    }
+
+    const normAbs = resolvedSockAbs.replace(/\\/g, "/")
+    tokens.add(`sock:${normAbs}`)
+    for (const fb of computeOverlongUdsCandidates(resolvedSockAbs)) {
+      tokens.add(`sock:${fb.replace(/\\/g, "/")}`)
+    }
+    if (resolvedSockAbs === defaultSockAbs || !rawPath) {
+      tokens.add(`proj:${projectKey}`)
+    } else {
+      // Also allow shorthand `Impl/<name>` / `App/<name>` because Philia.Project.resolveSocketClientPath
+      // reads target's config.yml `philia.path`!
+      tokens.add(`proj:${projectKey}`)
+    }
+
+    const display =
+      typeof rawPath === "string" && rawPath.trim() ? rawPath.trim() : `${projectKey}/${rpcName}`
+    return { rpcType, rpcRole, display, tokens }
+  }
+
+  private buildClientTargetTokens(
+    clientDir: string,
+    rawTarget: string,
+    transport: "Socket" | "WebSocket" | "Http",
+  ): Set<string> {
+    const tokens = new Set<string>()
+    const trimmed = rawTarget.trim()
+    if (!trimmed) return tokens
+
+    if (transport === "WebSocket" || transport === "Http") {
+      const scheme = transport === "Http" ? "http" : "ws"
+      const parsed = parseWsOrHttpEndpoint(trimmed, scheme)
+      if (parsed) {
+        for (const t of parsed.tokens) tokens.add(t)
+      }
+      return tokens
+    }
+
+    // Socket Client
+    if (/^(Impl|App)\/[^/\\]+$/.test(trimmed)) {
+      tokens.add(`proj:${trimmed}`)
+      const [kPart, instName] = trimmed.split("/")
+      const targetDir = this.projectDir(kPart === "Impl" ? "impl" : "app", instName)
+      tokens.add(`sock:${Path.resolve(targetDir, "Philia").replace(/\\/g, "/")}`)
+      return tokens
+    }
+    if (trimmed === "TTY/WebTTY" || trimmed === "Project/TTY/Philia") {
+      const ttySock = Path.resolve(this.workspaceRoot, "Project", "TTY", "Philia")
+      tokens.add(`sock:${ttySock.replace(/\\/g, "/")}`)
+      for (const fb of computeOverlongUdsCandidates(ttySock)) {
+        tokens.add(`sock:${fb.replace(/\\/g, "/")}`)
+      }
+      return tokens
+    }
+    if (trimmed.startsWith("tcp://")) {
+      try {
+        const u = new URL(trimmed)
+        tokens.add(`tcp://${normalizeLoopbackHost(u.hostname)}:${u.port}`)
+      } catch {}
+      return tokens
+    }
+
+    const stripped = stripLocalRpcPrefix(trimmed)
+    const resolved = Path.isAbsolute(stripped)
+      ? Path.resolve(stripped)
+      : stripped.startsWith("./") || stripped.startsWith("../")
+        ? Path.resolve(clientDir, stripped)
+        : Path.resolve(this.workspaceRoot, stripped)
+    tokens.add(`sock:${resolved.replace(/\\/g, "/")}`)
+    for (const fb of computeOverlongUdsCandidates(resolved)) {
+      tokens.add(`sock:${fb.replace(/\\/g, "/")}`)
+    }
+    return tokens
+  }
+
+  private async queryLiveConnectionsMap(): Promise<
+    Map<string, { activeCount: number; peers: Array<{ id: string; name: string; open: boolean }> }>
+  > {
+    const out = new Map<
+      string,
+      { activeCount: number; peers: Array<{ id: string; name: string; open: boolean }> }
+    >()
+    await Promise.all(
+      [...this.runtimes.values()].map(async rec => {
+        if (!rec.conn?.open) return
+        try {
+          const snap = await Promise.race([
+            rec.conn.call<any>("listConnections"),
+            delay(800).then(() => null),
+          ])
+          if (snap && typeof snap === "object" && Array.isArray(snap.peers)) {
+            out.set(rec.key, {
+              activeCount: Number(snap.activeCount) || 0,
+              peers: snap.peers
+                .filter((p: any) => p && typeof p === "object")
+                .map((p: any) => ({
+                  id: String(p.id ?? ""),
+                  name: String(p.name ?? "Philia"),
+                  open: Boolean(p.open),
+                })),
+            })
+          }
+        } catch {}
+      }),
+    )
+    return out
+  }
+
   async buildTopologyGraph(): Promise<TopologyGraphDto> {
     const implNodes: TopologyNodeDto[] = []
     const appNodes: TopologyNodeDto[] = []
@@ -1363,79 +1663,335 @@ export class WorkspaceCoordinator {
     const summaryMap = new Map(
       summaries.map(s => [`${s.kind === "impl" ? "Impl" : "App"}/${s.instanceName}`, s]),
     )
+    const liveConnMap = await this.queryLiveConnectionsMap()
 
     const rawConfigs = new Map<string, Record<string, any>>()
+    const projectDirs = new Map<string, string>()
+    const serverTokensByKey = new Map<string, Set<string>>()
+    const projectMetaIdByKey = new Map<string, string>()
+
     for (const rec of this.runtimes.values()) {
       const cfg = (await this.readRawConfigObj(rec.dir)) ?? {}
-      rawConfigs.set(rec.key, cfg)
       const sum = summaryMap.get(rec.key)
-      const rpcType = String(cfg.philia?.type ?? "Socket")
-      const rpcRole = String(cfg.philia?.role ?? "Server")
-      const listenEndpoint =
-        rpcRole === "Server"
-          ? rpcType === "WebSocket"
-            ? `ws://127.0.0.1:${cfg.philia?.path}`
-            : String(cfg.philia?.path || `${rec.key}/Philia`)
-          : "客户端主动连接"
+      const typeName = sum?.typeName ?? String(cfg.plugin ?? cfg.name ?? rec.instanceName)
+      if (isNonRpcServiceConfig(typeName, cfg)) {
+        // Control-plane service plugins (such as Philia-WebUI itself) do not participate in RPC data-plane topology
+        continue
+      }
+
+      rawConfigs.set(rec.key, cfg)
+      projectDirs.set(rec.key, rec.dir)
+      const metaId = cfg.philia?.opts?.meta?.id
+      if (typeof metaId === "string" && metaId) {
+        projectMetaIdByKey.set(rec.key, metaId)
+      }
+
+      const epInfo = this.buildServerEndpointInfo(rec.key, rec.dir, cfg.philia)
+      serverTokensByKey.set(rec.key, epInfo.tokens)
+      const liveSnap = liveConnMap.get(rec.key)
 
       const node: TopologyNodeDto = {
         key: rec.key,
         kind: rec.kind,
         instanceName: rec.instanceName,
-        typeName: sum?.typeName ?? rec.instanceName,
+        typeName,
         state: sum?.state ?? "STOPPED",
-        rpcType,
-        rpcRole,
-        listenEndpoint,
+        rpcType: epInfo.rpcType,
+        rpcRole: epInfo.rpcRole,
+        listenEndpoint: epInfo.display,
+        ...(liveSnap ? { activeConnections: liveSnap.activeCount } : {}),
       }
       if (rec.kind === "impl") implNodes.push(node)
       else appNodes.push(node)
     }
 
-    const allNodes = [...implNodes, ...appNodes]
+    // Check if any disk config points to WebTTY (`Project/TTY`) even when WebTTY is currently stopped
+    const ttyDefaultDir = Path.join(this.workspaceRoot, "Project", "TTY")
+    const ttyDefaultSock = Path.join(ttyDefaultDir, "Philia")
+    const ttyReferencedByConfig = [...rawConfigs.values()].some(cfg => {
+      const rawP = cfg.philia?.path
+      const arr = Array.isArray(rawP) ? rawP : rawP ? [rawP] : []
+      return arr.some(x => String(x).replace(/\\/g, "/").includes("Project/TTY"))
+    })
 
+    let webTtyNode: TopologyNodeDto | undefined
+    if (this.ttyRunning || ttyReferencedByConfig) {
+      const openCount = this.countOpenTtyClients()
+      const ttyPlaceKind: ProjectKind =
+        this.ttyRunning && this.ttyRole === "Client" && this.ttyTargetKey?.startsWith("Impl/")
+          ? "app"
+          : "impl"
+
+      const ttyState: ProjectRuntimeState = !this.ttyRunning
+        ? "STOPPED"
+        : this.ttyLastError
+          ? "ERROR"
+          : this.ttyRole === "Client" && openCount === 0
+            ? "STARTING"
+            : "RUNNING_CLEAN"
+
+      const ttyDisplayEndpoint =
+        this.ttyRole === "Client"
+          ? this.ttyTargetEndpoint || this.ttyTargetKey || "客户端主动连接"
+          : this.ttyTransport === "WebSocket"
+            ? `ws://127.0.0.1:${this.ttyWsPort ?? 0}`
+            : this.ttyListenPath || ttyDefaultSock
+
+      webTtyNode = {
+        key: "TTY/WebTTY",
+        kind: ttyPlaceKind,
+        instanceName: "WebTTY 调试沙盒",
+        typeName: "内置协议沙盒",
+        state: ttyState,
+        rpcType: this.ttyRunning ? this.ttyTransport : "Socket",
+        rpcRole: this.ttyRunning ? this.ttyRole : "Server",
+        listenEndpoint: ttyDisplayEndpoint,
+        virtual: true,
+        activeConnections: openCount,
+      }
+
+      const ttyTokens = new Set<string>()
+      if (!this.ttyRunning || this.ttyRole === "Server") {
+        if (this.ttyRunning && this.ttyTransport === "WebSocket" && this.ttyWsPort) {
+          ttyTokens.add(`ws://127.0.0.1:${this.ttyWsPort}`)
+          ttyTokens.add(`ws-port:${this.ttyWsPort}`)
+        } else {
+          const sockAbs = Path.resolve(this.ttyListenPath || ttyDefaultSock)
+          ttyTokens.add(`sock:${sockAbs.replace(/\\/g, "/")}`)
+          for (const fb of computeOverlongUdsCandidates(sockAbs)) {
+            ttyTokens.add(`sock:${fb.replace(/\\/g, "/")}`)
+          }
+        }
+      }
+      serverTokensByKey.set("TTY/WebTTY", ttyTokens)
+      projectDirs.set("TTY/WebTTY", ttyDefaultDir)
+      projectMetaIdByKey.set("TTY/WebTTY", this.ttyInstanceId)
+
+      if (ttyPlaceKind === "impl") implNodes.unshift(webTtyNode)
+      else appNodes.unshift(webTtyNode)
+    }
+
+    const allNodes = [...implNodes, ...appNodes]
+    const nodeByKey = new Map(allNodes.map(n => [n.key, n]))
+    const accountedServerPeers = new Map<string, number>()
+
+    const recordEdge = (opts: {
+      clientNode: TopologyNodeDto
+      serverNode: TopologyNodeDto
+      transport: "Socket" | "WebSocket" | "Http"
+      rawPath: string
+      virtual?: boolean
+    }) => {
+      const { clientNode, serverNode, transport, rawPath, virtual } = opts
+      const fromKey =
+        clientNode.kind === "impl" && serverNode.kind === "app"
+          ? clientNode.key
+          : serverNode.kind === "impl" && clientNode.kind === "app"
+            ? serverNode.key
+            : clientNode.key
+      const toKey = fromKey === clientNode.key ? serverNode.key : clientNode.key
+
+      const roleConflict = serverNode.rpcRole !== "Server"
+      const typeConflict = serverNode.rpcType !== transport
+      const warn = roleConflict
+        ? `${serverNode.key} 当前并非 Server 角色`
+        : typeConflict
+          ? `协议不匹配 (${transport} vs ${serverNode.rpcType})`
+          : undefined
+      if (warn) warnings.push(`${clientNode.key} -> ${serverNode.key}: ${warn}`)
+
+      const clientRunning =
+        clientNode.state === "RUNNING_CLEAN" ||
+        clientNode.state === "RUNNING_DIRTY" ||
+        clientNode.state === "STARTING"
+      const serverRunning =
+        serverNode.state === "RUNNING_CLEAN" || serverNode.state === "RUNNING_DIRTY"
+
+      let liveStatus: TopologyEdgeLiveStatus = "STOPPED"
+      if (warn) {
+        liveStatus = "CONFLICT"
+      } else if (clientNode.key === "TTY/WebTTY") {
+        liveStatus =
+          this.ttyRunning && this.countOpenTtyClients() > 0 && serverRunning
+            ? "CONNECTED"
+            : this.ttyRunning || serverRunning
+              ? "WAITING"
+              : "STOPPED"
+      } else if (serverNode.key === "TTY/WebTTY") {
+        liveStatus =
+          this.ttyRunning && this.countOpenTtyClients() > 0 && clientRunning
+            ? "CONNECTED"
+            : this.ttyRunning || clientRunning
+              ? "WAITING"
+              : "STOPPED"
+      } else if (clientRunning && serverRunning) {
+        const srvSnap = liveConnMap.get(serverNode.key)
+        const cliSnap = liveConnMap.get(clientNode.key)
+        const cliMetaId = projectMetaIdByKey.get(clientNode.key)
+        const peerMatched =
+          (srvSnap &&
+            (srvSnap.peers.some(p => p.open && cliMetaId && p.id === cliMetaId) ||
+              srvSnap.activeCount > 0)) ||
+          (cliSnap && cliSnap.activeCount > 0)
+        liveStatus = peerMatched || (!srvSnap && !cliSnap) ? "CONNECTED" : "WAITING"
+      } else if (clientRunning || serverRunning) {
+        liveStatus = "WAITING"
+      }
+
+      if (liveStatus === "CONNECTED") {
+        accountedServerPeers.set(
+          serverNode.key,
+          (accountedServerPeers.get(serverNode.key) ?? 0) + 1,
+        )
+      }
+
+      edges.push({
+        id: `${clientNode.key}->${serverNode.key}:${rawPath}`,
+        fromKey,
+        toKey,
+        clientKey: clientNode.key,
+        transport,
+        rawPath,
+        healthy: !warn,
+        liveStatus,
+        ...(virtual ? { virtual: true } : {}),
+        ...(warn ? { warning: warn } : {}),
+      })
+    }
+
+    // 1. Match all disk Client projects -> Server nodes
     for (const [clientKey, cfg] of rawConfigs) {
       const ph = cfg.philia
       if (ph?.role !== "Client") continue
+      const clientNode = nodeByKey.get(clientKey)
+      if (!clientNode) continue
       const transport = (ph.type ?? "Socket") as "Socket" | "WebSocket" | "Http"
       const paths: string[] = Array.isArray(ph.path)
         ? ph.path.map(String)
-        : typeof ph.path === "string"
-          ? [ph.path]
+        : typeof ph.path === "string" || typeof ph.path === "number"
+          ? [String(ph.path)]
           : []
 
       for (const rawPath of paths) {
         const matchedServer = this.matchTopologyTarget(
           clientKey,
+          projectDirs.get(clientKey) ?? this.workspaceRoot,
           rawPath,
           transport,
           allNodes,
-          rawConfigs,
+          serverTokensByKey,
         )
         if (matchedServer) {
-          const fromKey = clientKey.startsWith("Impl/") ? clientKey : matchedServer.key
-          const toKey = clientKey.startsWith("App/") ? clientKey : matchedServer.key
-          const roleConflict = matchedServer.rpcRole !== "Server"
-          const typeConflict = matchedServer.rpcType !== transport
-          const warn = roleConflict
-            ? `${matchedServer.key} 当前并非 Server 角色`
-            : typeConflict
-              ? `协议不匹配 (${transport} vs ${matchedServer.rpcType})`
-              : undefined
-          if (warn) warnings.push(`${clientKey} -> ${matchedServer.key}: ${warn}`)
-          edges.push({
-            id: `${clientKey}->${matchedServer.key}:${rawPath}`,
-            fromKey,
-            toKey,
-            clientKey,
-            transport,
-            rawPath,
-            healthy: !warn,
-            ...(warn ? { warning: warn } : {}),
-          })
+          recordEdge({ clientNode, serverNode: matchedServer, transport, rawPath })
         } else {
           warnings.push(`${clientKey} 引用了外部或未找到的目标地址: ${rawPath}`)
         }
+      }
+    }
+
+    // 2. Match WebTTY running in Client mode -> target Server node!
+    if (this.ttyRunning && this.ttyRole === "Client" && webTtyNode) {
+      const rawRef = this.ttyTargetKey || this.ttyTargetEndpoint || ""
+      let matchedServer = this.ttyTargetKey ? nodeByKey.get(this.ttyTargetKey) : undefined
+      if (!matchedServer && rawRef) {
+        matchedServer = this.matchTopologyTarget(
+          "TTY/WebTTY",
+          ttyDefaultDir,
+          rawRef,
+          this.ttyTransport,
+          allNodes,
+          serverTokensByKey,
+        )
+      }
+      if (matchedServer) {
+        recordEdge({
+          clientNode: webTtyNode,
+          serverNode: matchedServer,
+          transport: this.ttyTransport,
+          rawPath: this.ttyTargetEndpoint || rawRef,
+          virtual: true,
+        })
+      } else if (rawRef) {
+        // External target endpoint connected by WebTTY Client
+        const extKey = "External/WebTTY-Target"
+        const extNode: TopologyNodeDto = {
+          key: extKey,
+          kind: webTtyNode.kind === "impl" ? "app" : "impl",
+          instanceName: rawRef,
+          typeName: "外部 RPC 服务端",
+          state: this.countOpenTtyClients() > 0 ? "RUNNING_CLEAN" : "STOPPED",
+          rpcType: this.ttyTransport,
+          rpcRole: "Server",
+          listenEndpoint: rawRef,
+          external: true,
+        }
+        if (extNode.kind === "impl") implNodes.push(extNode)
+        else appNodes.push(extNode)
+        nodeByKey.set(extKey, extNode)
+        recordEdge({
+          clientNode: webTtyNode,
+          serverNode: extNode,
+          transport: this.ttyTransport,
+          rawPath: rawRef,
+          virtual: true,
+        })
+      }
+    }
+
+    // 3. Synthesize live external connected peers (e.g., Yunzai-Bot, CLI `node . tty`, external Rust plugins)
+    const knownMetaIds = new Set(projectMetaIdByKey.values())
+    for (const [serverKey, snap] of liveConnMap.entries()) {
+      const serverNode = nodeByKey.get(serverKey)
+      if (serverNode?.rpcRole !== "Server") continue
+      const openPeers = snap.peers.filter(p => p.open)
+      const accounted = accountedServerPeers.get(serverKey) ?? 0
+      if (openPeers.length <= accounted) continue
+
+      let remainingUnaccounted = openPeers.length - accounted
+      for (const peer of openPeers) {
+        if (peer.id && knownMetaIds.has(peer.id)) continue
+        if (peer.name === "Philia-WebTTY" && webTtyNode) continue
+        if (remainingUnaccounted <= 0) break
+        remainingUnaccounted--
+
+        const shortId = peer.id ? peer.id.slice(-6) : String(remainingUnaccounted)
+        const extKey = `External/${peer.id || `${serverKey}-${shortId}`}`
+        if (!nodeByKey.has(extKey)) {
+          const extKind: ProjectKind = serverNode.kind === "impl" ? "app" : "impl"
+          const extNode: TopologyNodeDto = {
+            key: extKey,
+            kind: extKind,
+            instanceName:
+              peer.name && peer.name !== "Philia"
+                ? `${peer.name} (${shortId})`
+                : `外部客户端 (${shortId})`,
+            typeName: "实时外部接入节点",
+            state: "RUNNING_CLEAN",
+            rpcType: serverNode.rpcType,
+            rpcRole: "Client",
+            listenEndpoint: "外部进程直连",
+            external: true,
+            activeConnections: 1,
+          }
+          if (extKind === "impl") implNodes.push(extNode)
+          else appNodes.push(extNode)
+          nodeByKey.set(extKey, extNode)
+        }
+        const extNode = nodeByKey.get(extKey)!
+        const fromKey = serverNode.kind === "impl" ? serverNode.key : extNode.key
+        const toKey = fromKey === serverNode.key ? extNode.key : serverNode.key
+        edges.push({
+          id: `${extNode.key}->${serverNode.key}:live`,
+          fromKey,
+          toKey,
+          clientKey: extNode.key,
+          transport: (serverNode.rpcType as "Socket" | "WebSocket" | "Http") || "Socket",
+          rawPath: serverNode.listenEndpoint,
+          healthy: true,
+          liveStatus: "CONNECTED",
+          livePeerName: peer.name,
+          virtual: true,
+        })
       }
     }
 
@@ -1444,36 +2000,46 @@ export class WorkspaceCoordinator {
 
   private matchTopologyTarget(
     clientKey: string,
+    clientDir: string,
     rawPath: string,
-    transport: string,
+    transport: "Socket" | "WebSocket" | "Http",
     allNodes: TopologyNodeDto[],
-    rawConfigs: Map<string, Record<string, any>>,
+    serverTokensByKey: Map<string, Set<string>>,
   ): TopologyNodeDto | undefined {
-    const clean = rawPath.replace(/\\/g, "/").replace(/^(file|unix):\/\//, "")
-    for (const node of allNodes) {
-      if (node.key === clientKey) continue
-      if (
-        clean === node.key ||
-        clean.endsWith(`/${node.key}/Philia`) ||
-        clean.includes(`../${node.key}/`)
-      ) {
-        return node
-      }
-      const cfg = rawConfigs.get(node.key)
-      if (
-        transport === "WebSocket" &&
-        cfg?.philia?.type === "WebSocket" &&
-        cfg.philia.role === "Server"
-      ) {
-        if (clean.endsWith(`:${cfg.philia.path}`) || clean.endsWith(`:${cfg.philia.path}/`)) {
-          return node
+    const clientTokens = this.buildClientTargetTokens(clientDir, rawPath, transport)
+    // Pass 1: prefer matching a node configured as `Server`
+    for (const passRole of ["Server", "any"] as const) {
+      for (const node of allNodes) {
+        if (node.key === clientKey) continue
+        if (passRole === "Server" && node.rpcRole !== "Server") continue
+        const srvTokens = serverTokensByKey.get(node.key)
+        if (!srvTokens) continue
+        for (const ct of clientTokens) {
+          if (srvTokens.has(ct)) return node
         }
       }
     }
     return undefined
   }
 
+  private async allocateUnusedWsPort(preferred = 2536): Promise<number> {
+    const used = new Set<number>()
+    for (const rec of this.runtimes.values()) {
+      const cfg = await this.readRawConfigObj(rec.dir)
+      const parsed = parseWsOrHttpEndpoint(cfg?.philia?.path, "ws")
+      if (parsed?.port) used.add(parsed.port)
+    }
+    if (this.ttyRunning && this.ttyWsPort) used.add(this.ttyWsPort)
+    let p = preferred
+    while (used.has(p) && p < 65530) p++
+    return p
+  }
+
   async linkTopologyProjects(implName: string, appName: string): Promise<TopologyGraphDto> {
+    if (implName === "WebTTY 调试沙盒" || implName === "WebTTY") {
+      await this.startTtySandbox({ targetKey: `App/${appName}` })
+      return this.buildTopologyGraph()
+    }
     const implDir = this.projectDir("impl", implName)
     const appDir = this.projectDir("app", appName)
     const implCfg = await this.readRawConfigObj(implDir)
@@ -1482,9 +2048,13 @@ export class WorkspaceCoordinator {
 
     const implRole = implCfg.philia?.role ?? "Server"
     if (implRole === "Server") {
+      const wsInfo =
+        implCfg.philia?.type === "WebSocket"
+          ? parseWsOrHttpEndpoint(implCfg.philia.path, "ws")
+          : null
       const targetExpr =
         implCfg.philia?.type === "WebSocket"
-          ? `ws://127.0.0.1:${implCfg.philia.path}`
+          ? (wsInfo?.display ?? `ws://127.0.0.1:${implCfg.philia.path}`)
           : `Impl/${implName}`
       const nextPaths = new Set<string>(
         Array.isArray(appCfg.philia?.path) && appCfg.philia?.role === "Client"
@@ -1499,11 +2069,33 @@ export class WorkspaceCoordinator {
         role: "Client",
         path: [...nextPaths],
       }
-      await writeYamlAtomicPreservingComments(Path.join(appDir, "config.yml"), appCfg)
+      const appType = String(appCfg.plugin ?? appCfg.name ?? appName)
+      const check = await this.validateCandidateConfig("app", appType, appCfg, appDir)
+      if (!check.valid) {
+        throw Error(check.errors.map(e => `${e.path}: ${e.message}`).join("; "))
+      }
+      await writeYamlAtomicPreservingComments(Path.join(appDir, "config.yml"), check.normalized)
     } else {
+      if (appCfg.philia?.role !== "Server") {
+        const freePort = await this.allocateUnusedWsPort(2536)
+        appCfg.philia = {
+          ...appCfg.philia,
+          name: appCfg.philia?.name ?? "Philia",
+          type: implCfg.philia?.type ?? "Socket",
+          role: "Server",
+          ...(implCfg.philia?.type === "WebSocket"
+            ? {
+                path: typeof appCfg.philia?.path === "number" ? appCfg.philia.path : freePort,
+              }
+            : {}),
+        }
+        await writeYamlAtomicPreservingComments(Path.join(appDir, "config.yml"), appCfg)
+      }
+      const appWsInfo =
+        appCfg.philia?.type === "WebSocket" ? parseWsOrHttpEndpoint(appCfg.philia.path, "ws") : null
       const targetExpr =
         appCfg.philia?.type === "WebSocket" && appCfg.philia?.role === "Server"
-          ? `ws://127.0.0.1:${appCfg.philia.path}`
+          ? (appWsInfo?.display ?? `ws://127.0.0.1:${appCfg.philia.path}`)
           : `App/${appName}`
       const nextPaths = new Set<string>(
         Array.isArray(implCfg.philia?.path) ? implCfg.philia.path.map(String) : [],
@@ -1514,18 +2106,6 @@ export class WorkspaceCoordinator {
         role: "Client",
         path: [...nextPaths],
       }
-      if (appCfg.philia?.role !== "Server") {
-        appCfg.philia = {
-          ...appCfg.philia,
-          name: appCfg.philia?.name ?? "Philia",
-          type: implCfg.philia?.type ?? "Socket",
-          role: "Server",
-          ...(implCfg.philia?.type === "WebSocket"
-            ? { path: typeof appCfg.philia?.path === "number" ? appCfg.philia.path : 2536 }
-            : {}),
-        }
-        await writeYamlAtomicPreservingComments(Path.join(appDir, "config.yml"), appCfg)
-      }
       await writeYamlAtomicPreservingComments(Path.join(implDir, "config.yml"), implCfg)
     }
 
@@ -1534,19 +2114,36 @@ export class WorkspaceCoordinator {
   }
 
   async unlinkTopologyEdge(clientKey: string, rawPath: string): Promise<TopologyGraphDto> {
+    if (clientKey === "TTY/WebTTY") {
+      await this.stopTtySandbox()
+      return this.buildTopologyGraph()
+    }
+    if (clientKey.startsWith("External/")) {
+      throw Error("外部进程直连连接无法从配置文件移除，请在外部进程侧断开")
+    }
     const [kindRaw, instanceName] = clientKey.split("/")
     const kind: ProjectKind = kindRaw.toLowerCase() === "impl" ? "impl" : "app"
     const dir = this.projectDir(kind, instanceName)
     const cfg = await this.readRawConfigObj(dir)
-    if (!cfg?.philia || !Array.isArray(cfg.philia.path)) return this.buildTopologyGraph()
+    if (!cfg?.philia) return this.buildTopologyGraph()
 
-    const filtered = cfg.philia.path.map(String).filter((p: string) => p !== rawPath)
+    const currentPaths: string[] = Array.isArray(cfg.philia.path)
+      ? cfg.philia.path.map(String)
+      : typeof cfg.philia.path === "string"
+        ? [cfg.philia.path]
+        : []
+    if (!currentPaths.length) return this.buildTopologyGraph()
+
+    const filtered = currentPaths.filter((p: string) => p !== rawPath)
     if (filtered.length > 0) {
       cfg.philia.path = filtered
     } else {
       cfg.philia.role = "Server"
-      if (cfg.philia.type === "WebSocket") cfg.philia.path = 2536
-      else delete cfg.philia.path
+      if (cfg.philia.type === "WebSocket") {
+        cfg.philia.path = await this.allocateUnusedWsPort(2536)
+      } else {
+        delete cfg.philia.path
+      }
     }
     await writeYamlAtomicPreservingComments(Path.join(dir, "config.yml"), cfg)
     await this.broadcastProjectsSnapshot()
@@ -1790,15 +2387,186 @@ export class WorkspaceCoordinator {
 
   // ==================== Built-in Full-Event Web TTY Chat Sandbox ====================
 
+  private countOpenTtyClients(): number {
+    const clients: Set<any> | undefined = this.ttyImpl?.philia?.clients
+    if (!clients) return 0
+    let open = 0
+    for (const c of clients) {
+      if (c?.open) open++
+    }
+    return open
+  }
+
+  private collectTtyPeers(): TtyPeerDto[] {
+    const clients: Set<any> | undefined = this.ttyImpl?.philia?.clients
+    if (!clients) return []
+    const peers: TtyPeerDto[] = []
+    for (const c of clients) {
+      peers.push({
+        id: String(c?.meta?.remote?.id ?? ""),
+        name: String(c?.meta?.remote?.name ?? "Philia"),
+        open: Boolean(c?.open),
+      })
+    }
+    return peers
+  }
+
   getTtyState(): TtyStateDto {
+    const openCount = this.countOpenTtyClients()
+    const peers = this.collectTtyPeers()
+    let connectionStatus: TtyStateDto["connectionStatus"] = "stopped"
+    if (this.ttyRunning) {
+      if (this.ttyLastError) {
+        connectionStatus = "error"
+      } else if (this.ttyRole === "Server") {
+        connectionStatus = openCount > 0 ? "connected" : "listening"
+      } else {
+        connectionStatus = openCount > 0 ? "connected" : "connecting"
+      }
+    }
+
     return {
       running: this.ttyRunning,
+      role: this.ttyRole,
+      transport: this.ttyTransport,
+      ...(this.ttyTargetKey ? { targetKey: this.ttyTargetKey } : {}),
+      ...(this.ttyTargetEndpoint ? { targetEndpoint: this.ttyTargetEndpoint } : {}),
+      connectionStatus,
+      ...(this.ttyLastError ? { lastError: this.ttyLastError } : {}),
       listenPath: this.ttyListenPath,
-      connectedClients: this.ttyImpl?.philia?.clients?.size ?? 0,
-      botSelf: this.ttyImpl?.self ?? { id: "webui_bot", name: "Philia 测试机器人" },
+      ...(this.ttyWsPort ? { wsPort: this.ttyWsPort } : {}),
+      connectedClients: openCount,
+      peers,
+      botSelf: this.ttyImpl?.self ?? { id: "10000", name: "Philia 沙盒机器人" },
       messages: this.ttyMessages.slice(-200),
       pendingRequests: this.ttyPendingRequests.slice(-50),
     }
+  }
+
+  clearTtySandboxMessages(): TtyStateDto {
+    this.ttyMessages = []
+    this.ttyPendingRequests = []
+    const state = this.getTtyState()
+    this.emit({ type: "tty_updated", tty: state })
+    return state
+  }
+
+  async listTtyTargets(): Promise<TtyTargetOptionDto[]> {
+    const summaries = await this.listProjects()
+    const sumMap = new Map(
+      summaries.map(s => [`${s.kind === "impl" ? "Impl" : "App"}/${s.instanceName}`, s]),
+    )
+    const targets: TtyTargetOptionDto[] = []
+
+    for (const rec of this.runtimes.values()) {
+      const cfg = (await this.readRawConfigObj(rec.dir)) ?? {}
+      const sum = sumMap.get(rec.key)
+      const typeName = sum?.typeName ?? String(cfg.plugin ?? cfg.name ?? rec.instanceName)
+      if (isNonRpcServiceConfig(typeName, cfg)) continue
+      const rpcTypeRaw = String(cfg.philia?.type ?? "Socket")
+      if (rpcTypeRaw !== "Socket" && rpcTypeRaw !== "WebSocket") continue
+      const rpcType = rpcTypeRaw as "Socket" | "WebSocket"
+      const rpcRole: "Server" | "Client" = cfg.philia?.role === "Client" ? "Client" : "Server"
+
+      let endpoint = ""
+      if (rpcRole === "Server") {
+        const resolved = this.resolveConnectTargetForServerProject(rec.dir, cfg.philia)
+        endpoint = resolved.endpoint
+      } else {
+        const rawArr = Array.isArray(cfg.philia?.path)
+          ? cfg.philia.path
+          : cfg.philia?.path !== undefined
+            ? [cfg.philia.path]
+            : []
+        endpoint = rawArr.length > 0 ? String(rawArr[0]) : ""
+      }
+
+      targets.push({
+        key: rec.key,
+        kind: rec.kind,
+        instanceName: rec.instanceName,
+        typeName,
+        state: sum?.state ?? "STOPPED",
+        rpcType,
+        rpcRole,
+        endpoint,
+        suggestedTtyRole: rpcRole === "Server" ? "Client" : "Server",
+      })
+    }
+
+    // Sort: running Server targets first, then stopped Server targets, then Client targets
+    targets.sort((a, b) => {
+      const aSrv = a.rpcRole === "Server" ? 0 : 1
+      const bSrv = b.rpcRole === "Server" ? 0 : 1
+      if (aSrv !== bSrv) return aSrv - bSrv
+      const aRun = a.state === "RUNNING_CLEAN" || a.state === "RUNNING_DIRTY" ? 0 : 1
+      const bRun = b.state === "RUNNING_CLEAN" || b.state === "RUNNING_DIRTY" ? 0 : 1
+      if (aRun !== bRun) return aRun - bRun
+      return a.key.localeCompare(b.key)
+    })
+    return targets
+  }
+
+  private resolveConnectTargetForServerProject(
+    targetDir: string,
+    philiaCfg: Record<string, any> | undefined,
+  ): { transport: "Socket" | "WebSocket"; endpoint: string } {
+    const transport: "Socket" | "WebSocket" =
+      philiaCfg?.type === "WebSocket" ? "WebSocket" : "Socket"
+    if (transport === "WebSocket") {
+      const parsed = parseWsOrHttpEndpoint(philiaCfg?.path, "ws")
+      return {
+        transport: "WebSocket",
+        endpoint: parsed?.display ?? `ws://127.0.0.1:${philiaCfg?.path ?? 2536}`,
+      }
+    }
+
+    const rawPath = philiaCfg?.path
+    if (typeof rawPath === "number" && Number.isInteger(rawPath)) {
+      return { transport: "Socket", endpoint: `tcp://127.0.0.1:${rawPath}` }
+    }
+    if (typeof rawPath === "string" && rawPath.trim().startsWith("tcp://")) {
+      try {
+        const u = new URL(rawPath.trim())
+        return {
+          transport: "Socket",
+          endpoint: `tcp://${normalizeLoopbackHost(u.hostname)}:${u.port}`,
+        }
+      } catch {}
+    }
+
+    const rpcName = String(philiaCfg?.name || "Philia")
+    let absSock = Path.resolve(targetDir, rpcName)
+    let explicitUnix = false
+    if (typeof rawPath === "string" && rawPath.trim()) {
+      explicitUnix = rawPath.trim().startsWith("unix://")
+      const stripped = stripLocalRpcPrefix(rawPath)
+      absSock = Path.isAbsolute(stripped)
+        ? Path.resolve(stripped)
+        : Path.resolve(targetDir, stripped)
+    }
+
+    // Prefer existing overlong filesystem UDS (`/tmp/philia-ipc-<sha256_24>.sock`) when present
+    for (const fb of computeOverlongUdsCandidates(absSock)) {
+      if (fss.existsSync(fb)) {
+        return {
+          transport: "Socket",
+          endpoint: process.platform === "linux" ? `unix://${fb}` : fb,
+        }
+      }
+    }
+
+    if (explicitUnix) {
+      return { transport: "Socket", endpoint: `unix://${absSock}` }
+    }
+    if (process.platform === "linux" && fss.existsSync(absSock)) {
+      try {
+        if (fss.lstatSync(absSock).isSocket()) {
+          return { transport: "Socket", endpoint: `unix://${absSock}` }
+        }
+      } catch {}
+    }
+    return { transport: "Socket", endpoint: absSock }
   }
 
   private appendTtyBubble(bubble: TtyMessageBubbleDto) {
@@ -1807,22 +2575,142 @@ export class WorkspaceCoordinator {
     this.emit({ type: "tty_updated", tty: this.getTtyState() })
   }
 
-  async startTtySandbox(): Promise<TtyStateDto> {
-    if (this.ttyRunning) return this.getTtyState()
+  async startTtySandbox(reqCfg?: TtyModeConfig): Promise<TtyStateDto> {
+    const hasExplicitCfg = Boolean(
+      reqCfg &&
+        (reqCfg.role !== undefined ||
+          reqCfg.type !== undefined ||
+          reqCfg.path !== undefined ||
+          (reqCfg.targetKey !== undefined && reqCfg.targetKey !== "")),
+    )
+
+    if (this.ttyRunning && !hasExplicitCfg) {
+      return this.getTtyState()
+    }
     if (!this.hostMods?.TtyImplClass || !this.hostMods?.LoggerMod) {
       throw Error("需在 Philia 宿主工作区下启用内置 TTY 协议沙盒")
     }
 
+    if (this.ttyRunning) {
+      await this.stopTtySandbox()
+    }
+
     const ttyDir = Path.join(this.workspaceRoot, "Project", "TTY")
     await fs.mkdir(ttyDir, { recursive: true })
-    const sockPath = Path.join(ttyDir, "Philia")
+    const defaultSockPath = Path.join(ttyDir, "Philia")
+
+    let nextRole: "Server" | "Client" = reqCfg?.role ?? "Server"
+    let nextType: "Socket" | "WebSocket" = reqCfg?.type ?? "Socket"
+    let nextTargetKey: string | undefined = reqCfg?.targetKey?.trim() || undefined
+    let resolvedClientTarget = ""
+    let serverListenTarget: string | number = defaultSockPath
+
+    if (nextTargetKey) {
+      const [kindPart, ...rest] = nextTargetKey.split("/")
+      const instName = rest.join("/")
+      if (!instName || (kindPart !== "Impl" && kindPart !== "App")) {
+        throw Error(`无效的目标配置键: ${nextTargetKey}`)
+      }
+      const targetDir = this.projectDir(kindPart === "Impl" ? "impl" : "app", instName)
+      const targetCfg = await this.readRawConfigObj(targetDir)
+      if (!targetCfg?.philia) {
+        throw Error(`目标配置 ${nextTargetKey} 未包含有效的 philia RPC 配置段`)
+      }
+      const targetRole: "Server" | "Client" =
+        targetCfg.philia.role === "Client" ? "Client" : "Server"
+
+      if (reqCfg?.role) {
+        nextRole = reqCfg.role
+      } else {
+        nextRole = targetRole === "Server" ? "Client" : "Server"
+      }
+
+      if (nextRole === "Client") {
+        if (targetRole !== "Server" && reqCfg?.path === undefined) {
+          throw Error(
+            `目标配置 ${nextTargetKey} 的角色是 Client（主动连接方），无法作为服务端被连接；请改选 Server 角色项目或切换 WebTTY 为 Server 监听模式`,
+          )
+        }
+        const resolved = this.resolveConnectTargetForServerProject(targetDir, targetCfg.philia)
+        nextType = reqCfg?.type ?? resolved.transport
+        resolvedClientTarget =
+          reqCfg?.path !== undefined && String(reqCfg.path).trim() !== ""
+            ? String(reqCfg.path).trim()
+            : resolved.endpoint
+      } else {
+        // Server mode matching an existing Client config's target endpoint
+        nextType = reqCfg?.type ?? (targetCfg.philia.type === "WebSocket" ? "WebSocket" : "Socket")
+        const firstRaw = Array.isArray(targetCfg.philia.path)
+          ? targetCfg.philia.path[0]
+          : targetCfg.philia.path
+        if (nextType === "WebSocket") {
+          const parsed = parseWsOrHttpEndpoint(reqCfg?.path ?? firstRaw, "ws")
+          serverListenTarget = parsed?.port ?? 2536
+        } else if (reqCfg?.path !== undefined && String(reqCfg.path).trim()) {
+          serverListenTarget = stripLocalRpcPrefix(String(reqCfg.path).trim())
+        } else if (typeof firstRaw === "string" && firstRaw.trim()) {
+          const stripped = stripLocalRpcPrefix(firstRaw.trim())
+          serverListenTarget = Path.isAbsolute(stripped)
+            ? stripped
+            : Path.resolve(targetDir, stripped)
+        }
+      }
+    } else if (nextRole === "Client") {
+      if (reqCfg?.path === undefined || String(reqCfg.path).trim() === "") {
+        throw Error("客户端模式必须选择目标配置或填写目标连接地址")
+      }
+      const raw = String(reqCfg.path).trim()
+      if (nextType === "WebSocket") {
+        const parsed = parseWsOrHttpEndpoint(raw, "ws")
+        if (!parsed) throw Error(`无效的 WebSocket 地址: ${raw}`)
+        resolvedClientTarget = parsed.display
+      } else if (/^(Impl|App)\/[^/\\]+$/.test(raw)) {
+        nextTargetKey = raw
+        const [kPart, instName] = raw.split("/")
+        const tDir = this.projectDir(kPart === "Impl" ? "impl" : "app", instName)
+        const tCfg = await this.readRawConfigObj(tDir)
+        const resolved = this.resolveConnectTargetForServerProject(tDir, tCfg?.philia)
+        resolvedClientTarget = resolved.endpoint
+      } else {
+        resolvedClientTarget = raw
+      }
+    } else {
+      // Server mode without targetKey
+      if (nextType === "WebSocket") {
+        const portNum =
+          reqCfg?.path !== undefined && String(reqCfg.path).trim() !== "" ? Number(reqCfg.path) : 0
+        if (!Number.isInteger(portNum) || portNum < 0 || portNum > 65535) {
+          throw Error("WebSocket 监听端口必须在 0-65535 之间")
+        }
+        serverListenTarget = portNum
+      } else if (reqCfg?.path !== undefined && String(reqCfg.path).trim() !== "") {
+        serverListenTarget = String(reqCfg.path).trim()
+      }
+    }
+
     const logger = this.hostMods.LoggerMod.getLogger("WEB-TTY")
-    const impl = new this.hostMods.TtyImplClass(logger, {
-      name: "Philia",
-      type: "Socket",
-      role: "Server",
-      path: sockPath,
-    })
+    const philiaConfig: Record<string, any> =
+      nextRole === "Client"
+        ? {
+            name: "Philia",
+            type: nextType,
+            role: "Client",
+            path: [resolvedClientTarget],
+            opts: {
+              meta: { id: this.ttyInstanceId, name: "Philia-WebTTY" },
+            },
+          }
+        : {
+            name: "Philia",
+            type: nextType,
+            role: "Server",
+            path: serverListenTarget,
+            opts: {
+              meta: { id: this.ttyInstanceId, name: "Philia-WebTTY" },
+            },
+          }
+
+    const impl = new this.hostMods.TtyImplClass(logger, philiaConfig)
     impl.path = ttyDir
     impl.self = { id: "10000", name: "Philia 沙盒机器人" }
     impl.user = { id: "20001", name: "测试开发者" }
@@ -1848,6 +2736,27 @@ export class WorkspaceCoordinator {
         timestamp: Date.now(),
       })
       return ret
+    }
+
+    // 1b. Intercept outbound sendMultiMsg (forward message bundle)
+    if (typeof impl.handle.sendMultiMsg === "function") {
+      const origSendMulti = impl.handle.sendMultiMsg.bind(impl.handle)
+      impl.handle.sendMultiMsg = async (req: any) => {
+        const ret = await origSendMulti(req)
+        const nodes = Array.isArray(req?.data) ? req.data : []
+        this.appendTtyBubble({
+          id: typeof ret?.id === "string" ? ret.id : ulid(),
+          direction: "outbound",
+          scene: req?.scene === "group" ? "group" : "user",
+          senderId: impl.self.id,
+          senderName: impl.self.name,
+          ...(req?.scene === "group" ? { groupId: req.id, groupName: impl.group.name } : {}),
+          summary: `[合并转发消息 · 共 ${nodes.length} 条记录]`,
+          segments: nodes,
+          timestamp: Date.now(),
+        })
+        return ret
+      }
     }
 
     // 2. Intercept outbound bot delMsg (recall)
@@ -1925,10 +2834,55 @@ export class WorkspaceCoordinator {
       }
     }
 
+    this.ttyLastError = undefined
     await impl.start()
+
+    // Hook client close/connect callbacks on live Client instances so UI updates immediately
+    const notifyTtyState = () => {
+      this.ttyLastOpenCount = this.countOpenTtyClients()
+      this.emit({ type: "tty_updated", tty: this.getTtyState() })
+    }
+    if (impl.philia?.clients) {
+      for (const cli of impl.philia.clients) {
+        const prevConn = cli.connected_fn
+        cli.connected_fn = (...args: any[]) => {
+          prevConn?.apply(cli, args)
+          notifyTtyState()
+        }
+        const prevClosed = cli.closed_fn
+        cli.closed_fn = (...args: any[]) => {
+          prevClosed?.apply(cli, args)
+          notifyTtyState()
+        }
+      }
+    }
+
     this.ttyImpl = impl
     this.ttyRunning = true
-    this.ttyListenPath = sockPath
+    this.ttyRole = nextRole
+    this.ttyTransport = nextType
+    this.ttyTargetKey = nextTargetKey
+    this.ttyTargetEndpoint = nextRole === "Client" ? resolvedClientTarget : undefined
+
+    if (nextRole === "Server") {
+      if (nextType === "WebSocket") {
+        const addr = impl.philia?.server?.server?.address?.()
+        const boundPort =
+          typeof addr === "object" && addr && typeof addr.port === "number"
+            ? addr.port
+            : Number(serverListenTarget) || undefined
+        this.ttyWsPort = boundPort
+        this.ttyListenPath = boundPort ? `ws://127.0.0.1:${boundPort}` : ""
+      } else {
+        this.ttyWsPort = undefined
+        this.ttyListenPath = String(serverListenTarget)
+      }
+    } else {
+      this.ttyWsPort = undefined
+      this.ttyListenPath = resolvedClientTarget
+    }
+
+    this.ttyLastOpenCount = this.countOpenTtyClients()
     const state = this.getTtyState()
     this.emit({ type: "tty_updated", tty: state })
     return state
@@ -1940,9 +2894,27 @@ export class WorkspaceCoordinator {
       this.ttyImpl = null
     }
     this.ttyRunning = false
+    this.ttyWsPort = undefined
+    this.ttyLastError = undefined
+    this.ttyLastOpenCount = 0
     const state = this.getTtyState()
     this.emit({ type: "tty_updated", tty: state })
     return state
+  }
+
+  private async ensureTtyReadyForDispatch(): Promise<any> {
+    if (!this.ttyRunning || !this.ttyImpl) {
+      if (this.ttyRole === "Client" || this.ttyTargetKey) {
+        throw Error("WebTTY 客户端尚未启动，请先选择目标配置并点击建立连接")
+      }
+      await this.startTtySandbox()
+    }
+    if (this.ttyRole === "Client" && this.countOpenTtyClients() === 0) {
+      throw Error(
+        `WebTTY 客户端尚未连上目标服务端 (${this.ttyTargetKey || this.ttyTargetEndpoint || "unknown"})，请确认目标项目已启动并处于 Server 监听状态`,
+      )
+    }
+    return this.ttyImpl
   }
 
   async sendTtySandboxMessage(input: {
@@ -1954,10 +2926,7 @@ export class WorkspaceCoordinator {
     groupName?: string
     segments: TtySegmentInput[]
   }): Promise<TtyStateDto> {
-    if (!this.ttyRunning || !this.ttyImpl) {
-      await this.startTtySandbox()
-    }
-    const impl = this.ttyImpl
+    const impl = await this.ensureTtyReadyForDispatch()
     const senderId = input.senderId?.trim() || "20001"
     const senderName = input.senderName?.trim() || "测试开发者"
     const groupId = input.groupId?.trim() || "80001"
@@ -2073,10 +3042,7 @@ export class WorkspaceCoordinator {
   }
 
   async simulateTtySandboxEvent(input: TtySimulateEventInput): Promise<TtyStateDto> {
-    if (!this.ttyRunning || !this.ttyImpl) {
-      await this.startTtySandbox()
-    }
-    const impl = this.ttyImpl
+    const impl = await this.ensureTtyReadyForDispatch()
     const scene = input.scene ?? "group"
     const senderId = input.senderId?.trim() || "20001"
     const senderName = input.senderName?.trim() || "测试开发者"

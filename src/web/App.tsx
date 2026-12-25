@@ -544,7 +544,12 @@ function ProjectSectionGrid({
                         <Button
                           size="xs"
                           variant="danger"
-                          disabled={busy}
+                          disabled={busy || Boolean(p.isSelf)}
+                          title={
+                            p.isSelf
+                              ? "当前为承载本页面的 WebUI 自身进程，请在宿主终端停止"
+                              : undefined
+                          }
                           onClick={() => onAction("stop", p.instanceName)}
                         >
                           <Square className="w-3 h-3" />
@@ -553,7 +558,12 @@ function ProjectSectionGrid({
                         <Button
                           size="xs"
                           variant={p.dirtyConfig ? "warning" : "secondary"}
-                          disabled={busy}
+                          disabled={busy || Boolean(p.isSelf)}
+                          title={
+                            p.isSelf
+                              ? "当前为承载本页面的 WebUI 自身进程，请在宿主终端重启"
+                              : undefined
+                          }
                           onClick={() => onAction("restart", p.instanceName)}
                         >
                           <RotateCw className="w-3 h-3" />
@@ -602,7 +612,10 @@ function ProjectSectionGrid({
                     <Button
                       size="xs"
                       variant="ghost"
-                      disabled={busy}
+                      disabled={busy || Boolean(p.isSelf)}
+                      title={
+                        p.isSelf ? "当前为承载本页面的 WebUI 自身进程，不可直接删除" : undefined
+                      }
                       onClick={() => {
                         if (window.confirm(`确认删除项目 ${p.instanceName} 及其配置目录？`)) {
                           onAction("delete", p.instanceName)

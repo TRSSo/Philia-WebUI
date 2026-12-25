@@ -9,6 +9,7 @@ import { Hono } from "hono"
 import { WebSocket, WebSocketServer } from "ws"
 import type {
   ProjectKind,
+  TtyModeConfig,
   TtySimulateEventInput,
   WorkspaceBackupBundleDto,
   WsClientFrame,
@@ -24,6 +25,8 @@ export interface StartWebUiOptions {
   port?: number
   token?: string
   staticDir?: string
+  configPath?: string
+  selfProjectKey?: string
 }
 
 export interface WebUiServerHandle {
@@ -65,10 +68,13 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     host: opts.host,
     port: opts.port,
     token: opts.token,
+    configPath: opts.configPath,
   })
   const serverCfg = await auth.init()
 
-  const coordinator = new WorkspaceCoordinator(workspaceRoot)
+  const coordinator = new WorkspaceCoordinator(workspaceRoot, {
+    selfProjectKey: opts.selfProjectKey,
+  })
   await coordinator.init()
 
   const app = new Hono()
@@ -375,11 +381,18 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
 
   // Full-Event Web TTY Chat Sandbox
   app.get("/api/v1/tty/state", c => c.json({ ok: true, tty: coordinator.getTtyState() }))
-  app.post("/api/v1/tty/start", async c =>
-    c.json({ ok: true, tty: await coordinator.startTtySandbox() }),
+  app.get("/api/v1/tty/targets", async c =>
+    c.json({ ok: true, targets: await coordinator.listTtyTargets() }),
   )
+  app.post("/api/v1/tty/start", async c => {
+    const body = await c.req.json<TtyModeConfig>().catch(() => undefined)
+    return c.json({ ok: true, tty: await coordinator.startTtySandbox(body) })
+  })
   app.post("/api/v1/tty/stop", async c =>
     c.json({ ok: true, tty: await coordinator.stopTtySandbox() }),
+  )
+  app.post("/api/v1/tty/clear", c =>
+    c.json({ ok: true, tty: coordinator.clearTtySandboxMessages() }),
   )
   app.post("/api/v1/tty/send", async c => {
     const body = await c.req.json<Parameters<typeof coordinator.sendTtySandboxMessage>[0]>()

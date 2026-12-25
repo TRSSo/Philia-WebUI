@@ -1,0 +1,63 @@
+name: Philia-WebUI
+runtime: typescript
+type: app
+desc: Philia 通用聊天应用框架 WebUI 可视化管理控制台
+schema:
+  $schema: https://json-schema.org/draft/2020-12/schema
+  type: object
+  title: Philia WebUI 托管服务配置
+  required:
+    - id
+    - name
+    - host
+    - port
+  properties:
+    id:
+      type: string
+      minLength: 1
+      x-philia:
+        title: 项目实例 ID
+        autoGenerate: ulid
+        readonly: true
+        widget: hidden
+        order: 1
+    name:
+      type: string
+      minLength: 1
+      default: Philia-WebUI
+      x-philia:
+        title: 插件名称
+        readonly: true
+        skipInWizard: true
+        order: 2
+    host:
+      type: string
+      default: 127.0.0.1
+      title: WebUI 监听地址
+      x-philia:
+        title: WebUI 监听地址
+        prompt: "请输入 WebUI 监听地址:"
+        widget: text
+        order: 10
+    port:
+      type: integer
+      minimum: 1
+      maximum: 65535
+      default: 2530
+      title: WebUI 监听端口
+      x-philia:
+        title: WebUI 监听端口
+        prompt: "请输入 WebUI 监听端口:"
+        widget: port
+        order: 11
+    access_token:
+      type: string
+      title: 访问密钥 (Access Token)
+      description: 留空则首次启动时自动生成高强度随机密钥并写回配置文件
+      x-philia:
+        title: 访问密钥 (可选，留空自动生成)
+        prompt: "请输入自定义访问密钥 (直接回车自动生成):"
+        widget: password
+        secret: true
+        omitIfEmpty: true
+        order: 12

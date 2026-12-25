@@ -6,7 +6,7 @@ import { useUiStore } from "./ui-store.js"
 
 class RealtimeWsClient {
   private ws: WebSocket | null = null
-  private activeLogSubs = new Map<string, number>()
+  private activeLogSubs = new Map<string, { count: number; level: number }>()
   private activePacketSubs = new Map<string, { count: number; includeHeartbeat: boolean }>()
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private pingTimer: ReturnType<typeof setInterval> | null = null
@@ -36,18 +36,25 @@ class RealtimeWsClient {
   }
 
   subscribeLogs(projectKey: string, level = 0): () => void {
-    const prevCount = this.activeLogSubs.get(projectKey) ?? 0
-    this.activeLogSubs.set(projectKey, prevCount + 1)
-    if (prevCount === 0) {
+    const prev = this.activeLogSubs.get(projectKey)
+    if (!prev) {
+      this.activeLogSubs.set(projectKey, { count: 1, level })
       this.send({ op: "subscribe_logs", projectKey, level })
+    } else {
+      const nextLevel = Math.min(prev.level, level)
+      prev.count += 1
+      if (nextLevel !== prev.level) {
+        prev.level = nextLevel
+        this.send({ op: "subscribe_logs", projectKey, level: nextLevel })
+      }
     }
     return () => {
-      const cur = this.activeLogSubs.get(projectKey) ?? 0
-      if (cur <= 1) {
+      const cur = this.activeLogSubs.get(projectKey)
+      if (!cur || cur.count <= 1) {
         this.activeLogSubs.delete(projectKey)
         this.send({ op: "unsubscribe_logs", projectKey })
       } else {
-        this.activeLogSubs.set(projectKey, cur - 1)
+        cur.count -= 1
       }
     }
   }
@@ -88,8 +95,8 @@ class RealtimeWsClient {
     sock.onopen = () => {
       this.retryAttempt = 0
       useUiStore.getState().setWsStatus(true)
-      for (const projectKey of this.activeLogSubs.keys()) {
-        this.send({ op: "subscribe_logs", projectKey, level: 0 })
+      for (const [projectKey, info] of this.activeLogSubs.entries()) {
+        this.send({ op: "subscribe_logs", projectKey, level: info.level })
       }
       for (const [projectKey, info] of this.activePacketSubs.entries()) {
         this.send({
@@ -123,11 +130,17 @@ class RealtimeWsClient {
         }
       } else if (frame.type === "projects_updated") {
         store.setProjects(frame.projects)
-        this.queryClient?.invalidateQueries({ queryKey: ["topology"] })
+        if (store.activeTab === "topology") {
+          this.queryClient?.invalidateQueries({ queryKey: ["topology"] })
+        }
+        if (store.activeTab === "tty") {
+          this.queryClient?.invalidateQueries({ queryKey: ["tty-targets"] })
+        }
       } else if (frame.type === "notices_updated") {
         store.setNotices(frame.notices)
       } else if (frame.type === "tty_updated") {
         store.setTty(frame.tty)
+        this.queryClient?.invalidateQueries({ queryKey: ["topology"] })
       } else if (frame.type === "log_batch") {
         projectLogStore.appendBatch(frame.projectKey, frame.events)
       } else if (frame.type === "packet_batch") {

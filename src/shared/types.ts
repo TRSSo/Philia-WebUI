@@ -61,6 +61,7 @@ export interface ProjectSummaryDto {
   rpcRole?: string
   rpcTarget?: string
   dirtyConfig: boolean
+  isSelf?: boolean
   lastError?: string
   metrics?: ProjectMetricsDto
 }
@@ -183,6 +184,8 @@ export interface NoticeDto {
   dismissible?: boolean
 }
 
+export type TopologyEdgeLiveStatus = "CONNECTED" | "WAITING" | "STOPPED" | "CONFLICT"
+
 export interface TopologyNodeDto {
   key: string
   kind: ProjectKind
@@ -192,6 +195,9 @@ export interface TopologyNodeDto {
   rpcType: string
   rpcRole: string
   listenEndpoint: string
+  virtual?: boolean
+  external?: boolean
+  activeConnections?: number
 }
 
 export interface TopologyEdgeDto {
@@ -202,6 +208,9 @@ export interface TopologyEdgeDto {
   transport: "Socket" | "WebSocket" | "Http"
   rawPath: string
   healthy: boolean
+  liveStatus?: TopologyEdgeLiveStatus
+  livePeerName?: string
+  virtual?: boolean
   warning?: string
 }
 
@@ -315,11 +324,43 @@ export interface TtySimulateEventInput {
   callbackData?: string
 }
 
+export interface TtyModeConfig {
+  role?: "Server" | "Client"
+  type?: "Socket" | "WebSocket"
+  path?: string | number
+  targetKey?: string
+}
+
+export interface TtyTargetOptionDto {
+  key: string
+  kind: ProjectKind
+  instanceName: string
+  typeName: string
+  state: ProjectRuntimeState
+  rpcType: "Socket" | "WebSocket" | "Http"
+  rpcRole: "Server" | "Client"
+  endpoint: string
+  suggestedTtyRole: "Client" | "Server"
+}
+
+export interface TtyPeerDto {
+  id: string
+  name: string
+  open: boolean
+}
+
 export interface TtyStateDto {
   running: boolean
+  role?: "Server" | "Client"
+  transport?: "Socket" | "WebSocket"
+  targetKey?: string
+  targetEndpoint?: string
+  connectionStatus?: "stopped" | "listening" | "connecting" | "connected" | "error"
+  lastError?: string
   listenPath: string
   wsPort?: number
   connectedClients: number
+  peers?: TtyPeerDto[]
   botSelf: { id: string; name: string }
   messages: TtyMessageBubbleDto[]
   pendingRequests?: TtyPendingRequestDto[]

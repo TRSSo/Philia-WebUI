@@ -105,7 +105,7 @@ export function computeOverlongUdsCandidates(socketFilePath: string): string[] {
 function resolvePlatformIpcCandidates(socketFilePath: string): string[] {
   const abs = Path.resolve(socketFilePath)
   if (process.platform === "win32") {
-    return [abs.startsWith("\\") ? abs : `\\?pipe\${abs}`]
+    return [abs.startsWith("\\") ? abs : `\\\\?\\pipe\\${abs}`]
   }
   const out: string[] = []
   if (process.platform === "linux") {

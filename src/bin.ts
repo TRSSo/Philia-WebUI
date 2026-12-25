@@ -13,7 +13,7 @@ for (let i = 0; i < args.length; i++) {
   if ((arg === "--host" || arg === "-H") && args[i + 1]) host = args[++i]
   else if ((arg === "--port" || arg === "-p") && args[i + 1]) port = Number(args[++i])
   else if (arg === "--token" && args[i + 1]) token = args[++i]
-  else if ((arg === "--workspace" || arg === "-w") && args[i + 1]) {
+  else if ((arg === "--workspace" || arg === "-w" || arg === "--root") && args[i + 1]) {
     workspaceRoot = Path.resolve(args[++i])
   }
 }
