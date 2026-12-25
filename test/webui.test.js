@@ -211,7 +211,7 @@ test("Config Schema Engine, Secret Redaction, Comment-Preserving YAML AST, Topol
       typeName: "OneBotv11",
       instanceName: "ob-bridge",
       config: {
-        server: { type: "ws-reverse", path: 4536 },
+        server: { type: "ws", path: 4536 },
         philia: { name: "Philia", type: "Socket", role: "Server" },
       },
     }),
@@ -329,7 +329,7 @@ test("Host Philia Integration: Live Project Lifecycle, RUNNING_DIRTY detection, 
       instanceName: "live-ob",
       autoStart: true,
       config: {
-        server: { type: "ws-reverse", path: 19536 },
+        server: { type: "ws", path: 19536 },
         philia: {
           name: "Philia",
           type: "Socket",
@@ -658,7 +658,7 @@ test("Observability, Live WS Packet Sniffer, Full-Event WebTTY Sandbox, Sub-Plug
     YAML.stringify({
       id: "01TESTSUBPLUGIN00000000000",
       name: "OneBotv11",
-      server: { type: "ws-reverse", path: 29536 },
+      server: { type: "ws", path: 29536 },
       philia: { name: "Philia", type: "Socket", role: "Server" },
     }),
     "utf8",
