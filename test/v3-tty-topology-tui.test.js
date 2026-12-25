@@ -411,7 +411,7 @@ test("Topology endpoint normalizer resolves custom philia.name, relative ../ pat
       YAML.stringify({
         id: "01J00000000000000000000203",
         name: "OneBotv11",
-        server: { type: "ws", path: 3002 },
+        server: { type: "ws-reverse", path: 3002 },
         philia: { name: "Philia", type: "WebSocket", role: "Server", path: "0.0.0.0:2588" },
       }),
     )
@@ -484,7 +484,7 @@ test("Topology endpoint normalizer resolves custom philia.name, relative ../ pat
       YAML.stringify({
         id: "01J00000000000000000000206",
         name: "OneBotv11",
-        server: { type: "ws", path: 3005 },
+        server: { type: "ws-reverse", path: 3005 },
         philia: { name: "Philia", type: "WebSocket", role: "Server", path: 2536 },
       }),
     )
@@ -609,6 +609,40 @@ test("Topology Graph synthesizes live external connected peers via ProjectManage
     await externalClient?.stop?.().catch(() => {})
     await projectManager?.stop?.().catch(() => {})
     await dataPlaneServer?.stop?.().catch(() => {})
+    await handle.close()
+    await fs.rm(wsDir, { recursive: true, force: true })
+  }
+})
+
+test("OneBotv11 Impl vs App schema enforces 11.onebot.dev forward/reverse WS direction", async () => {
+  const wsDir = await createLinkedWorkspace("philia-webui-ob11-dir-")
+  const handle = await startWebUiServer({
+    workspaceRoot: wsDir,
+    host: "127.0.0.1",
+    port: 0,
+    token: "ob11-dir-test-token",
+  })
+
+  try {
+    const { reqJson } = await loginClient(handle)
+
+    // Impl/OneBotv11: `ws` connects to OneBotv11 server URL; `ws-reverse` listens on port
+    const { data: implSchemaData } = await reqJson("/api/v1/schemas/impl/OneBotv11")
+    const implVariants =
+      implSchemaData.schema.properties.server.properties.path["x-philia"].variants
+    const implWsVar = implVariants.find(v => v.when.equals === "ws")
+    const implRevVar = implVariants.find(v => v.when.equals === "ws-reverse")
+    assert.equal(implWsVar.schema.type, "string")
+    assert.equal(implRevVar.schema.type, "integer")
+
+    // App/OneBotv11: `ws` listens on port as OneBotv11 service; `ws-reverse` connects to OneBotv11 app URL
+    const { data: appSchemaData } = await reqJson("/api/v1/schemas/app/OneBotv11")
+    const appVariants = appSchemaData.schema.properties.server.properties.path["x-philia"].variants
+    const appWsVar = appVariants.find(v => v.when.equals === "ws")
+    const appRevVar = appVariants.find(v => v.when.equals === "ws-reverse")
+    assert.equal(appWsVar.schema.type, "integer")
+    assert.equal(appRevVar.schema.type, "string")
+  } finally {
     await handle.close()
     await fs.rm(wsDir, { recursive: true, force: true })
   }
