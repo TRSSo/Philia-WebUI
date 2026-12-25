@@ -1,9 +1,9 @@
-import { type Static, type TSchema, Type } from "typebox"
+import type { Static, TSchema } from "typebox"
 import Format from "typebox/format"
 import Value from "typebox/value"
 import { ulid } from "ulid"
 
-export { Format, type Static, type TSchema, Type, Value }
+export type { Static, TSchema }
 
 export const SECRET_MASK = "••••••••"
 

@@ -4,34 +4,45 @@ import fs from "node:fs/promises"
 import Path from "node:path"
 import stream from "node:stream/promises"
 import { setTimeout as delay } from "node:timers/promises"
+import { promisify } from "node:util"
 import zlib from "node:zlib"
 import { ulid } from "ulid"
 import YAML from "yaml"
 import {
   getFallbackProjectSchema,
   normalizeConfigWithSchema,
+  type PhiliaJsonSchema,
   type PhiliaOptionItem,
   redactConfigSecrets,
   restoreRedactedSecrets,
+  SECRET_MASK,
   validateConfigSchema,
 } from "../shared/schema.js"
 import type {
   LogFileCategoryDto,
   LoggerEventDto,
   NoticeDto,
+  PluginMarketCatalogItemDto,
   PluginSummaryDto,
   ProjectConfigResponseDto,
   ProjectKind,
+  ProjectMetricsDto,
   ProjectRuntimeState,
   ProjectSummaryDto,
   ProjectTemplateDto,
+  RpcPacketEventDto,
   SchemaBundleDto,
+  SubPluginInfoDto,
   TopologyEdgeDto,
   TopologyGraphDto,
   TopologyNodeDto,
   TtyMessageBubbleDto,
+  TtyPendingRequestDto,
   TtySegmentInput,
+  TtySimulateEventInput,
   TtyStateDto,
+  WorkspaceBackupBundleDto,
+  WorkspaceBackupEntryDto,
   WsServerFrame,
 } from "../shared/types.js"
 import {
@@ -47,6 +58,44 @@ import {
   writeYamlAtomicPreservingComments,
 } from "./yaml-store.js"
 
+const execFileAsync = promisify(child_process.execFile)
+
+const OFFICIAL_PLUGIN_MARKET: Array<Omit<PluginMarketCatalogItemDto, "installed">> = [
+  {
+    id: "Philia-Impl-ICQQ",
+    name: "Philia-Impl-ICQQ",
+    repoUrl: "https://github.com/TRSSo/Philia-Impl-ICQQ.git",
+    runtime: "typescript",
+    kinds: ["impl"],
+    description: "ICQQ 协议实现端适配器，支持二维码、滑块验证与设备锁短信 Notice v2 交互登录",
+    official: true,
+  },
+  {
+    id: "Philia-App-Template",
+    name: "Philia-App-Template",
+    repoUrl: "https://github.com/TRSSo/Philia-App-Template.git",
+    runtime: "typescript",
+    kinds: ["app"],
+    description: "TypeScript 模块化应用端插件模板，支持子插件热重载与 Draft 2020-12 配置声明",
+    official: true,
+  },
+  {
+    id: "philia-rs-app-template",
+    name: "philia-rs-app-template",
+    repoUrl: "https://github.com/TRSSo/philia-rs-app-template.git",
+    runtime: "rust",
+    kinds: ["app"],
+    description: "Rust 原生高性能应用端插件工程模板，内置命令行 export-schema 与多协议支持",
+    official: true,
+  },
+]
+
+interface MetricsRateSnapshot {
+  ts: number
+  cpuTotalMicros: number
+  totalFrames: number
+}
+
 interface ManagedProjectRuntime {
   key: string
   kind: ProjectKind
@@ -58,6 +107,11 @@ interface ManagedProjectRuntime {
   conn?: ManagerRpcConnection
   logSubCount: number
   followingRpc: boolean
+  packetSubCount: number
+  followingPacketsRpc: boolean
+  includeHeartbeatPackets: boolean
+  lastMetricsSample?: MetricsRateSnapshot
+  latestMetrics?: ProjectMetricsDto
   mutex: Promise<unknown>
 }
 
@@ -68,12 +122,15 @@ export class WorkspaceCoordinator {
   private listeners = new Set<(frame: WsServerFrame) => void>()
   private logBatchBuffers = new Map<string, LoggerEventDto[]>()
   private logFlushTimer?: NodeJS.Timeout
+  private packetBatchBuffers = new Map<string, RpcPacketEventDto[]>()
+  private packetFlushTimer?: NodeJS.Timeout
   private pollTimer?: NodeJS.Timeout
   private zstdActiveCount = 0
 
   // Embedded Web TTY Sandbox state
   private ttyImpl: any = null
   private ttyMessages: TtyMessageBubbleDto[] = []
+  private ttyPendingRequests: TtyPendingRequestDto[] = []
   private ttyRunning = false
   private ttyListenPath = ""
 
@@ -86,7 +143,9 @@ export class WorkspaceCoordinator {
     await this.syncAllProjects()
 
     this.pollTimer = setInterval(() => {
-      this.syncAllProjects().catch(() => {})
+      this.syncAllProjects()
+        .then(projects => this.emit({ type: "projects_updated", projects }))
+        .catch(() => {})
     }, 3000)
     this.pollTimer.unref?.()
   }
@@ -94,6 +153,7 @@ export class WorkspaceCoordinator {
   async shutdown() {
     if (this.pollTimer) clearInterval(this.pollTimer)
     if (this.logFlushTimer) clearTimeout(this.logFlushTimer)
+    if (this.packetFlushTimer) clearTimeout(this.packetFlushTimer)
     await this.stopTtySandbox().catch(() => {})
     await Promise.allSettled([...this.runtimes.values()].map(r => r.conn?.close()))
     this.runtimes.clear()
@@ -110,6 +170,10 @@ export class WorkspaceCoordinator {
         fn(frame)
       } catch {}
     }
+  }
+
+  private workspacePluginDirs(): string[] {
+    return [Path.join(this.workspaceRoot, "plugin"), Path.join(this.workspaceRoot, "plugins")]
   }
 
   private projectDir(kind: ProjectKind, instanceName: string): string {
@@ -132,6 +196,9 @@ export class WorkspaceCoordinator {
         dir: this.projectDir(kind, instanceName),
         logSubCount: 0,
         followingRpc: false,
+        packetSubCount: 0,
+        followingPacketsRpc: false,
+        includeHeartbeatPackets: false,
         mutex: Promise.resolve(),
       }
       this.runtimes.set(key, rec)
@@ -172,10 +239,16 @@ export class WorkspaceCoordinator {
       conn.onPush("receiveLog", (ev: any) => {
         this.enqueueLogEvent(rec.key, ev)
       })
+      conn.onPush("receivePacket", (pkt: any) => {
+        this.enqueuePacketEvent(rec.key, pkt)
+      })
       conn.onClose(() => {
         if (rec.conn === conn) {
           rec.conn = undefined
           rec.followingRpc = false
+          rec.followingPacketsRpc = false
+          rec.latestMetrics = undefined
+          rec.lastMetricsSample = undefined
           this.broadcastProjectsSnapshot().catch(() => {})
           this.broadcastNoticesSnapshot().catch(() => {})
         }
@@ -185,10 +258,20 @@ export class WorkspaceCoordinator {
         rec.followingRpc = true
         await conn.call("followLog", { level: 0, handle: "receiveLog" }).catch(() => {})
       }
+      if (rec.packetSubCount > 0 && !rec.followingPacketsRpc) {
+        rec.followingPacketsRpc = true
+        await conn
+          .call("followPackets", {
+            handle: "receivePacket",
+            includeHeartbeat: rec.includeHeartbeatPackets,
+          })
+          .catch(() => {})
+      }
       return true
     } catch {
       rec.conn = undefined
       rec.followingRpc = false
+      rec.followingPacketsRpc = false
       return false
     }
   }
@@ -219,6 +302,38 @@ export class WorkspaceCoordinator {
     }
   }
 
+  private enqueuePacketEvent(projectKey: string, pkt: any) {
+    if (!pkt || typeof pkt !== "object") return
+    const item: RpcPacketEventDto = {
+      projectKey,
+      id: String(pkt.id ?? ulid()),
+      ts: typeof pkt.ts === "number" ? pkt.ts : Date.now(),
+      peerId: String(pkt.peerId ?? "peer"),
+      ...(pkt.peerName ? { peerName: String(pkt.peerName) } : {}),
+      direction: pkt.direction === "tx" ? "tx" : "rx",
+      kind: pkt.kind === "response" || pkt.kind === "error" ? pkt.kind : "request",
+      method: String(pkt.method ?? "unknown"),
+      ...(typeof pkt.durationMs === "number" ? { durationMs: pkt.durationMs } : {}),
+      sizeBytes: Number(pkt.sizeBytes ?? 0),
+      previewJson: String(pkt.previewJson ?? ""),
+    }
+    let list = this.packetBatchBuffers.get(projectKey)
+    if (!list) {
+      list = []
+      this.packetBatchBuffers.set(projectKey, list)
+    }
+    list.push(item)
+    if (!this.packetFlushTimer) {
+      this.packetFlushTimer = setTimeout(() => {
+        this.packetFlushTimer = undefined
+        for (const [k, packets] of this.packetBatchBuffers) {
+          if (packets.length) this.emit({ type: "packet_batch", projectKey: k, packets })
+        }
+        this.packetBatchBuffers.clear()
+      }, 40)
+    }
+  }
+
   async subscribeProjectLogs(projectKey: string, level = 0) {
     const rec = this.runtimes.get(projectKey)
     if (!rec) return
@@ -239,6 +354,108 @@ export class WorkspaceCoordinator {
     }
   }
 
+  async subscribeProjectPackets(projectKey: string, includeHeartbeat = false) {
+    const rec = this.runtimes.get(projectKey)
+    if (!rec) return
+    rec.packetSubCount++
+    rec.includeHeartbeatPackets = rec.includeHeartbeatPackets || includeHeartbeat
+    await this.attachManagerSocketIfRunning(rec)
+    if (rec.conn?.open && !rec.followingPacketsRpc) {
+      rec.followingPacketsRpc = true
+      await rec.conn
+        .call("followPackets", {
+          handle: "receivePacket",
+          includeHeartbeat: rec.includeHeartbeatPackets,
+        })
+        .catch(() => {})
+    }
+  }
+
+  async unsubscribeProjectPackets(projectKey: string) {
+    const rec = this.runtimes.get(projectKey)
+    if (!rec) return
+    rec.packetSubCount = Math.max(0, rec.packetSubCount - 1)
+    if (rec.packetSubCount === 0) {
+      rec.includeHeartbeatPackets = false
+      if (rec.conn?.open && rec.followingPacketsRpc) {
+        rec.followingPacketsRpc = false
+        await rec.conn.call("unfollowPackets").catch(() => {})
+      }
+    }
+  }
+
+  private async sampleRuntimeMetrics(
+    rec: ManagedProjectRuntime,
+  ): Promise<ProjectMetricsDto | undefined> {
+    if (!rec.conn?.open) {
+      rec.latestMetrics = undefined
+      rec.lastMetricsSample = undefined
+      return undefined
+    }
+    try {
+      const raw = await rec.conn.call<any>("getMetrics")
+      if (!raw || typeof raw !== "object") return rec.latestMetrics
+      const now = Date.now()
+      const rxFrames = Number(raw.rxFrames ?? 0)
+      const txFrames = Number(raw.txFrames ?? 0)
+      const totalFrames = rxFrames + txFrames
+      const cpuUserMicros = typeof raw.cpuUserMicros === "number" ? raw.cpuUserMicros : undefined
+      const cpuSystemMicros =
+        typeof raw.cpuSystemMicros === "number" ? raw.cpuSystemMicros : undefined
+      const cpuTotalMicros = (cpuUserMicros ?? 0) + (cpuSystemMicros ?? 0)
+
+      let cpuPercent = rec.latestMetrics?.cpuPercent
+      let mps = rec.latestMetrics?.mps ?? 0
+      if (rec.lastMetricsSample) {
+        const dtMs = now - rec.lastMetricsSample.ts
+        if (dtMs >= 200) {
+          const dFrames = Math.max(0, totalFrames - rec.lastMetricsSample.totalFrames)
+          mps = Math.round(((dFrames * 1000) / dtMs) * 10) / 10
+          if (cpuUserMicros !== undefined || cpuSystemMicros !== undefined) {
+            const dCpuMicros = Math.max(0, cpuTotalMicros - rec.lastMetricsSample.cpuTotalMicros)
+            cpuPercent = Math.round((dCpuMicros / (dtMs * 1000)) * 1000) / 10
+          }
+          rec.lastMetricsSample = { ts: now, cpuTotalMicros, totalFrames }
+        }
+      } else {
+        rec.lastMetricsSample = { ts: now, cpuTotalMicros, totalFrames }
+        if (cpuUserMicros !== undefined || cpuSystemMicros !== undefined) {
+          const upMs = Math.max(Number(raw.uptimeMs ?? 1), 1)
+          cpuPercent = Math.round((cpuTotalMicros / (upMs * 1000)) * 1000) / 10
+        }
+      }
+
+      const dto: ProjectMetricsDto = {
+        pid: Number(raw.pid ?? 0),
+        startedAt: Number(raw.startedAt ?? now),
+        uptimeMs: Number(raw.uptimeMs ?? 0),
+        ...(typeof raw.rssBytes === "number" ? { rssBytes: raw.rssBytes } : {}),
+        ...(typeof raw.heapUsedBytes === "number" ? { heapUsedBytes: raw.heapUsedBytes } : {}),
+        ...(cpuUserMicros !== undefined ? { cpuUserMicros } : {}),
+        ...(cpuSystemMicros !== undefined ? { cpuSystemMicros } : {}),
+        ...(cpuPercent !== undefined ? { cpuPercent } : {}),
+        mps,
+        rxFrames,
+        txFrames,
+        inboundEvents: Number(raw.inboundEvents ?? 0),
+        apiCalls: Number(raw.apiCalls ?? 0),
+      }
+      rec.latestMetrics = dto
+      return dto
+    } catch {
+      return rec.latestMetrics
+    }
+  }
+
+  async getProjectMetrics(
+    kind: ProjectKind,
+    instanceName: string,
+  ): Promise<ProjectMetricsDto | null> {
+    const rec = this.ensureRuntimeRecord(kind, instanceName)
+    if (!(await this.attachManagerSocketIfRunning(rec))) return null
+    return (await this.sampleRuntimeMetrics(rec)) ?? null
+  }
+
   private async readRawConfigObj(dir: string): Promise<Record<string, any> | null> {
     const file = Path.join(dir, "config.yml")
     if (!fss.existsSync(file)) return null
@@ -250,9 +467,25 @@ export class WorkspaceCoordinator {
     }
   }
 
+  private async findLocalPluginManifest(
+    typeName: string,
+  ): Promise<{ dir: string; hasCargo: boolean; manifest: Record<string, any> } | null> {
+    for (const dirName of ["plugin", "plugins"]) {
+      const pDir = Path.join(this.workspaceRoot, dirName, typeName)
+      if (!fss.existsSync(pDir) || !fss.statSync(pDir).isDirectory()) continue
+      const hasCargo = fss.existsSync(Path.join(pDir, "Cargo.toml"))
+      const manifestFile = Path.join(pDir, "philia.yml")
+      const manifest = fss.existsSync(manifestFile)
+        ? (YAML.parse(await fs.readFile(manifestFile, "utf8").catch(() => "")) ?? {})
+        : {}
+      return { dir: pDir, hasCargo, manifest }
+    }
+    return null
+  }
+
   async syncAllProjects(): Promise<ProjectSummaryDto[]> {
     if (this.hostMods?.ProjectRegistry?.refreshPlugins) {
-      await this.hostMods.ProjectRegistry.refreshPlugins().catch(() => {})
+      await this.hostMods.ProjectRegistry.refreshPlugins(this.workspacePluginDirs()).catch(() => {})
     }
 
     const seenKeys = new Set<string>()
@@ -305,17 +538,28 @@ export class WorkspaceCoordinator {
       }
 
       let noticeCount = 0
+      let metrics: ProjectMetricsDto | undefined
       if (rec.conn?.open) {
-        noticeCount = Number(await rec.conn.call("countNotice").catch(() => 0)) || 0
+        const [cnt, sampled] = await Promise.all([
+          rec.conn.call("countNotice").catch(() => 0),
+          this.sampleRuntimeMetrics(rec),
+        ])
+        noticeCount = Number(cnt) || 0
+        metrics = sampled
       }
 
       const typeName = String(cfg.plugin ?? cfg.name ?? rec.instanceName)
       const pluginInfo = this.hostMods?.ProjectRegistry?.getPluginInfo?.(typeName)
+      const localPlugin = !pluginInfo ? await this.findLocalPluginManifest(typeName) : null
       const runtime: "builtin" | "typescript" | "rust" = pluginInfo
         ? pluginInfo.runtime === "rust"
           ? "rust"
           : "typescript"
-        : "builtin"
+        : localPlugin
+          ? localPlugin.hasCargo || localPlugin.manifest.runtime === "rust"
+            ? "rust"
+            : "typescript"
+          : "builtin"
 
       const rpcPath = cfg.philia?.path
       const rpcTarget = Array.isArray(rpcPath)
@@ -337,6 +581,7 @@ export class WorkspaceCoordinator {
         rpcTarget,
         dirtyConfig: dirty,
         ...(rec.lastError ? { lastError: rec.lastError } : {}),
+        ...(metrics ? { metrics } : {}),
       })
     }
 
@@ -356,7 +601,7 @@ export class WorkspaceCoordinator {
   async listTemplates(): Promise<ProjectTemplateDto[]> {
     const out: ProjectTemplateDto[] = []
     if (this.hostMods?.ProjectRegistry) {
-      await this.hostMods.ProjectRegistry.refreshPlugins().catch(() => {})
+      await this.hostMods.ProjectRegistry.refreshPlugins(this.workspacePluginDirs()).catch(() => {})
       for (const kind of ["impl", "app"] as ProjectKind[]) {
         const reg = this.hostMods.ProjectRegistry[kind] ?? {}
         for (const typeName of Object.keys(reg)) {
@@ -378,13 +623,14 @@ export class WorkspaceCoordinator {
       return out
     }
 
-    return [
+    const builtins: ProjectTemplateDto[] = [
       {
         kind: "impl",
         typeName: "OneBotv11",
         label: "OneBotv11 (内置协议)",
         runtime: "builtin",
         built: true,
+        description: "Philia 标准实现端协议适配器",
       },
       {
         kind: "impl",
@@ -392,6 +638,7 @@ export class WorkspaceCoordinator {
         label: "Milky (内置协议)",
         runtime: "builtin",
         built: true,
+        description: "Philia 标准实现端协议适配器",
       },
       {
         kind: "app",
@@ -399,8 +646,24 @@ export class WorkspaceCoordinator {
         label: "OneBotv11 (内置协议)",
         runtime: "builtin",
         built: true,
+        description: "Philia 标准应用端协议桥接器",
       },
     ]
+
+    const discovered = await this.listPlugins()
+    for (const p of discovered) {
+      for (const kind of p.kinds) {
+        builtins.push({
+          kind,
+          typeName: p.name,
+          label: `[${p.runtime === "rust" ? "Rust" : "TS"}] ${p.name}`,
+          runtime: p.runtime,
+          built: p.built,
+          description: p.description ?? "Philia 模块化插件包",
+        })
+      }
+    }
+    return builtins
   }
 
   async resolveDynamicSources(): Promise<Record<string, PhiliaOptionItem[]>> {
@@ -419,7 +682,6 @@ export class WorkspaceCoordinator {
       }
     }
 
-    // Include Embedded WebTTY if running
     if (this.ttyRunning && this.ttyListenPath) {
       implServers.unshift({
         value: `file://${this.ttyListenPath}`,
@@ -457,6 +719,22 @@ export class WorkspaceCoordinator {
         }
       }
     }
+
+    // Standalone & Rust philia.yml manifest `schema` lookup
+    const localPlugin = await this.findLocalPluginManifest(typeName)
+    if (
+      localPlugin?.manifest?.schema &&
+      typeof localPlugin.manifest.schema === "object" &&
+      !Array.isArray(localPlugin.manifest.schema)
+    ) {
+      return {
+        kind,
+        typeName,
+        schema: localPlugin.manifest.schema as PhiliaJsonSchema,
+        sources,
+      }
+    }
+
     return {
       kind,
       typeName,
@@ -517,10 +795,15 @@ export class WorkspaceCoordinator {
     const dir = this.projectDir(opts.kind, instanceName)
     if (fss.existsSync(dir)) throw Error(`项目实例 ${opts.kind}/${instanceName} 已存在`)
 
-    const draft = {
+    const localPlugin = await this.findLocalPluginManifest(opts.typeName)
+    const pluginInfo = this.hostMods?.ProjectRegistry?.getPluginInfo?.(opts.typeName)
+    const isExternalPlugin = Boolean(pluginInfo || localPlugin)
+
+    const draft: Record<string, any> = {
       ...opts.config,
       id: opts.config.id || ulid(),
-      name: opts.typeName,
+      name: opts.config.name || opts.typeName,
+      ...(isExternalPlugin && !opts.config.plugin ? { plugin: opts.typeName } : {}),
       philia: {
         name: "Philia",
         ...opts.config.philia,
@@ -531,9 +814,8 @@ export class WorkspaceCoordinator {
       },
     }
 
-    const pluginInfo = this.hostMods?.ProjectRegistry?.getPluginInfo?.(opts.typeName)
     if (
-      pluginInfo?.runtime === "rust" &&
+      (pluginInfo?.runtime === "rust" || localPlugin?.hasCargo) &&
       draft.philia &&
       this.hostMods?.ProjectRegistry?.normalizeSocketClientPaths
     ) {
@@ -653,9 +935,9 @@ export class WorkspaceCoordinator {
       rec.lastError = undefined
       await this.broadcastProjectsSnapshot()
 
-      const runEntry = this.resolvePhiliaRunCommand(rec.dir)
+      const runEntry = await this.resolvePhiliaRunCommand(rec.dir, typeName)
       const child = child_process.spawn(runEntry.cmd, runEntry.args, {
-        cwd: this.workspaceRoot,
+        cwd: runEntry.cwd ?? this.workspaceRoot,
         detached: true,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
@@ -692,17 +974,39 @@ export class WorkspaceCoordinator {
     })
   }
 
-  private resolvePhiliaRunCommand(projectDir: string): { cmd: string; args: string[] } {
-    const candidates = [
+  private async resolvePhiliaRunCommand(
+    projectDir: string,
+    typeName: string,
+  ): Promise<{ cmd: string; args: string[]; cwd?: string }> {
+    const tsCandidates = [
       Path.join(this.workspaceRoot, "lib", "bin", "run.js"),
       Path.resolve(this.workspaceRoot, "../..", "lib", "bin", "run.js"),
     ]
-    for (const script of candidates) {
+    for (const script of tsCandidates) {
       if (fss.existsSync(script)) {
         return { cmd: process.execPath, args: [script, projectDir] }
       }
     }
-    return { cmd: "philia-rs", args: ["run", projectDir] }
+
+    // Standalone Rust plugin binary check
+    const localPlugin = await this.findLocalPluginManifest(typeName)
+    if (localPlugin?.hasCargo) {
+      const binName = String(localPlugin.manifest.bin ?? localPlugin.manifest.name ?? typeName)
+      const ext = process.platform === "win32" ? ".exe" : ""
+      for (const profile of ["release", "debug"]) {
+        const binPath = Path.join(localPlugin.dir, "target", profile, `${binName}${ext}`)
+        if (fss.existsSync(binPath)) {
+          return {
+            cmd: binPath,
+            args: ["run", "--config", Path.join(projectDir, "config.yml")],
+            cwd: projectDir,
+          }
+        }
+      }
+    }
+
+    const rsBin = process.env.PHILIA_RS_BIN || "philia-rs"
+    return { cmd: rsBin, args: ["run", projectDir] }
   }
 
   async stopProject(kind: ProjectKind, instanceName: string): Promise<void> {
@@ -730,6 +1034,9 @@ export class WorkspaceCoordinator {
     await rec.conn?.close().catch(() => {})
     rec.conn = undefined
     rec.followingRpc = false
+    rec.followingPacketsRpc = false
+    rec.latestMetrics = undefined
+    rec.lastMetricsSample = undefined
     rec.transientState = undefined
     await this.broadcastProjectsSnapshot()
   }
@@ -763,6 +1070,144 @@ export class WorkspaceCoordinator {
       this.runtimes.delete(rec.key)
     })
     await this.broadcastProjectsSnapshot()
+  }
+
+  // ==================== Running App Sub-Plugin Management ====================
+
+  async listProjectSubPlugins(
+    kind: ProjectKind,
+    instanceName: string,
+  ): Promise<SubPluginInfoDto[]> {
+    const rec = this.ensureRuntimeRecord(kind, instanceName)
+    if (!(await this.attachManagerSocketIfRunning(rec)) || !rec.conn) {
+      throw Error("目标项目未运行")
+    }
+    const list = await rec.conn.call<SubPluginInfoDto[]>("listSubPlugins")
+    return Array.isArray(list) ? list : []
+  }
+
+  async setProjectSubPluginEnabled(
+    kind: ProjectKind,
+    instanceName: string,
+    payload: { id?: string; name?: string; enabled: boolean },
+  ): Promise<SubPluginInfoDto[]> {
+    const rec = this.ensureRuntimeRecord(kind, instanceName)
+    if (!(await this.attachManagerSocketIfRunning(rec)) || !rec.conn) {
+      throw Error("目标项目未运行")
+    }
+    const list = await rec.conn.call<SubPluginInfoDto[]>("setSubPluginEnabled", payload)
+    return Array.isArray(list) ? list : []
+  }
+
+  async reloadProjectSubPlugins(
+    kind: ProjectKind,
+    instanceName: string,
+  ): Promise<SubPluginInfoDto[]> {
+    const rec = this.ensureRuntimeRecord(kind, instanceName)
+    if (!(await this.attachManagerSocketIfRunning(rec)) || !rec.conn) {
+      throw Error("目标项目未运行")
+    }
+    const list = await rec.conn.call<SubPluginInfoDto[]>("reloadSubPlugins")
+    return Array.isArray(list) ? list : []
+  }
+
+  // ==================== Workspace Config Backup Export & Import ====================
+
+  async exportWorkspaceBackup(): Promise<WorkspaceBackupBundleDto> {
+    await this.syncAllProjects()
+    const projects: WorkspaceBackupEntryDto[] = []
+    const sorted = [...this.runtimes.values()].sort((a, b) =>
+      a.kind === b.kind ? a.instanceName.localeCompare(b.instanceName) : a.kind === "impl" ? -1 : 1,
+    )
+    for (const rec of sorted) {
+      const cfgFile = Path.join(rec.dir, "config.yml")
+      if (!fss.existsSync(cfgFile)) continue
+      const rawText = await fs.readFile(cfgFile, "utf8")
+      const parsed = (YAML.parse(rawText) ?? {}) as Record<string, any>
+      const typeName = String(parsed.plugin ?? parsed.name ?? rec.instanceName)
+      const { schema } = await this.getSchemaForType(rec.kind, typeName)
+      const redactedObj = redactConfigSecrets(schema, parsed)
+      const redactedYaml = writeRedactedYamlPreview(rawText, redactedObj)
+      projects.push({
+        kind: rec.kind,
+        instanceName: rec.instanceName,
+        typeName,
+        config: redactedObj,
+        rawYaml: redactedYaml,
+      })
+    }
+    return {
+      version: 1,
+      exportedAt: Date.now(),
+      redacted: true,
+      projects,
+    }
+  }
+
+  async importWorkspaceBackup(payload: {
+    bundle: WorkspaceBackupBundleDto
+    overwrite?: boolean
+  }): Promise<{ imported: string[]; skipped: string[] }> {
+    const bundle = payload?.bundle
+    if (bundle?.version !== 1 || !Array.isArray(bundle.projects)) {
+      throw Error("无效的工作区备份包格式 (需为 version: 1)")
+    }
+    const overwrite = payload.overwrite ?? true
+    const imported: string[] = []
+    const skipped: string[] = []
+
+    for (const entry of bundle.projects) {
+      const kind: ProjectKind = entry.kind === "impl" ? "impl" : "app"
+      const instanceName = assertSafeSegment(entry.instanceName, "备份项目名")
+      const dir = this.projectDir(kind, instanceName)
+      const cfgFile = Path.join(dir, "config.yml")
+      const exists = fss.existsSync(cfgFile)
+      if (exists && !overwrite) {
+        skipped.push(`${kind === "impl" ? "Impl" : "App"}/${instanceName}`)
+        continue
+      }
+
+      const existingRaw = exists ? await fs.readFile(cfgFile, "utf8") : undefined
+      const existingObj = existingRaw
+        ? ((YAML.parse(existingRaw) ?? {}) as Record<string, any>)
+        : {}
+      const typeName = String(
+        entry.typeName || entry.config?.plugin || entry.config?.name || instanceName,
+      )
+      const { schema } = await this.getSchemaForType(kind, typeName)
+
+      const incoming = structuredClone(entry.config ?? {})
+      const restored = exists
+        ? restoreRedactedSecrets(schema, incoming, existingObj)
+        : stripUnresolvedSecretMasks(incoming)
+
+      if (!restored.id) restored.id = ulid()
+      if (!restored.name) restored.name = typeName
+
+      const check = await this.validateCandidateConfig(
+        kind,
+        typeName,
+        restored,
+        exists ? dir : undefined,
+      )
+      if (!check.valid) {
+        throw Error(
+          `导入 ${kind}/${instanceName} 配置校验未通过: ${check.errors
+            .map(e => `${e.path}: ${e.message}`)
+            .join("; ")}`,
+        )
+      }
+
+      await fs.mkdir(dir, { recursive: true })
+      const baseAst =
+        typeof entry.rawYaml === "string" && entry.rawYaml.trim() ? entry.rawYaml : existingRaw
+      await writeYamlAtomicPreservingComments(cfgFile, check.normalized, baseAst)
+      imported.push(`${kind === "impl" ? "Impl" : "App"}/${instanceName}`)
+    }
+
+    await this.syncAllProjects()
+    await this.broadcastProjectsSnapshot()
+    return { imported, skipped }
   }
 
   // ==================== Logs & .log.zst Streaming ====================
@@ -1004,7 +1449,7 @@ export class WorkspaceCoordinator {
     allNodes: TopologyNodeDto[],
     rawConfigs: Map<string, Record<string, any>>,
   ): TopologyNodeDto | undefined {
-    const clean = rawPath.replace(/\\/g, "/").replace(/^file:\/\//, "")
+    const clean = rawPath.replace(/\\/g, "/").replace(/^(file|unix):\/\//, "")
     for (const node of allNodes) {
       if (node.key === clientKey) continue
       if (
@@ -1108,23 +1553,60 @@ export class WorkspaceCoordinator {
     return this.buildTopologyGraph()
   }
 
-  // ==================== Workspace Plugins ====================
+  // ==================== Workspace Plugins & Git Plugin Market ====================
+
+  private async inspectPluginGitMeta(
+    pluginDir: string,
+  ): Promise<{ gitRemoteUrl?: string; gitBranch?: string; gitCommit?: string }> {
+    if (!fss.existsSync(Path.join(pluginDir, ".git"))) return {}
+    try {
+      const [remoteRes, branchRes, commitRes] = await Promise.all([
+        execFileAsync("git", ["-C", pluginDir, "remote", "get-url", "origin"], {
+          timeout: 4000,
+        }).catch(() => ({ stdout: "" })),
+        execFileAsync("git", ["-C", pluginDir, "rev-parse", "--abbrev-ref", "HEAD"], {
+          timeout: 4000,
+        }).catch(() => ({ stdout: "" })),
+        execFileAsync("git", ["-C", pluginDir, "rev-parse", "--short", "HEAD"], {
+          timeout: 4000,
+        }).catch(() => ({ stdout: "" })),
+      ])
+      const gitRemoteUrl = remoteRes.stdout.trim() || undefined
+      const gitBranch = branchRes.stdout.trim() || undefined
+      const gitCommit = commitRes.stdout.trim() || undefined
+      return {
+        ...(gitRemoteUrl ? { gitRemoteUrl } : {}),
+        ...(gitBranch ? { gitBranch } : {}),
+        ...(gitCommit ? { gitCommit } : {}),
+      }
+    } catch {
+      return {}
+    }
+  }
 
   async listPlugins(): Promise<PluginSummaryDto[]> {
     if (this.hostMods?.ProjectRegistry?.refreshPlugins) {
-      const list = await this.hostMods.ProjectRegistry.refreshPlugins()
-      return list
-        .filter((p: any) => p.name !== "Philia-WebUI" && p.name !== "philia-webui")
-        .map((p: any) => ({
-          name: p.name,
-          sourceDir: p.sourceDir,
-          runtime: p.runtime,
-          kinds: p.kinds,
-          built: Boolean(p.built),
-          hasCargo: Boolean(p.hasCargo),
-          description: p.description,
-          manifest: p.manifest ?? {},
-        }))
+      const list = await this.hostMods.ProjectRegistry.refreshPlugins(this.workspacePluginDirs())
+      const filtered = list.filter(
+        (p: any) => p.name !== "Philia-WebUI" && p.name !== "philia-webui",
+      )
+      return Promise.all(
+        filtered.map(async (p: any) => {
+          const pDir = p.dir || Path.join(this.workspaceRoot, p.sourceDir || "plugin", p.name)
+          const gitMeta = await this.inspectPluginGitMeta(pDir)
+          return {
+            name: p.name,
+            sourceDir: p.sourceDir || Path.basename(Path.dirname(pDir)),
+            runtime: p.runtime,
+            kinds: p.kinds,
+            built: Boolean(p.built),
+            hasCargo: Boolean(p.hasCargo),
+            description: p.description,
+            manifest: p.manifest ?? {},
+            ...gitMeta,
+          }
+        }),
+      )
     }
 
     const out: PluginSummaryDto[] = []
@@ -1139,6 +1621,7 @@ export class WorkspaceCoordinator {
         const manifest = fss.existsSync(manifestFile)
           ? (YAML.parse(await fs.readFile(manifestFile, "utf8").catch(() => "")) ?? {})
           : {}
+        const gitMeta = await this.inspectPluginGitMeta(pDir)
         out.push({
           name: e.name,
           sourceDir: dirName,
@@ -1150,15 +1633,123 @@ export class WorkspaceCoordinator {
                 ? ["impl", "app"]
                 : ["app"],
           built: hasCargo
-            ? fss.existsSync(Path.join(pDir, "target", "release"))
+            ? fss.existsSync(Path.join(pDir, "target", "release")) ||
+              fss.existsSync(Path.join(pDir, "target", "debug"))
             : fss.existsSync(Path.join(pDir, "lib")),
           hasCargo,
           description: manifest.desc ?? manifest.description,
           manifest,
+          ...gitMeta,
         })
       }
     }
     return out
+  }
+
+  async listPluginMarket(): Promise<PluginMarketCatalogItemDto[]> {
+    const installed = await this.listPlugins()
+    const installedNames = new Set(installed.map(p => p.name.toLowerCase()))
+    const installedUrls = new Set(
+      installed.map(p => p.gitRemoteUrl?.replace(/\.git$/i, "").toLowerCase()).filter(Boolean),
+    )
+    return OFFICIAL_PLUGIN_MARKET.map(item => {
+      const cleanUrl = item.repoUrl.replace(/\.git$/i, "").toLowerCase()
+      return {
+        ...item,
+        installed: installedNames.has(item.name.toLowerCase()) || installedUrls.has(cleanUrl),
+      }
+    })
+  }
+
+  private validateGitRepoUrl(rawUrl: string): { url: string; derivedName: string } {
+    const trimmed = rawUrl.trim()
+    if (!trimmed || trimmed.startsWith("-")) {
+      throw Error("非法的 Git 仓库地址")
+    }
+    let parsed: URL
+    try {
+      parsed = new URL(trimmed)
+    } catch {
+      throw Error("Git 仓库地址必须为完整的 https:// 或 file:// URL")
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "file:") {
+      throw Error("仅允许 https:// (或本地测试 file://) Git 仓库协议")
+    }
+    const base = Path.basename(parsed.pathname).replace(/\.git$/i, "")
+    if (!base) throw Error("无法从 URL 推断插件仓库目录名")
+    const derivedName = assertSafeSegment(base, "插件仓库目录名")
+    return { url: trimmed, derivedName }
+  }
+
+  async installGitPlugin(opts: {
+    repoUrl: string
+    name?: string
+    branch?: string
+  }): Promise<{ pluginName: string; branch: string; plugins: PluginSummaryDto[] }> {
+    const { url, derivedName } = this.validateGitRepoUrl(opts.repoUrl)
+    const pluginName = opts.name?.trim()
+      ? assertSafeSegment(opts.name.trim(), "插件目录名")
+      : derivedName
+    if (opts.branch && (opts.branch.startsWith("-") || !/^[A-Za-z0-9._/-]+$/.test(opts.branch))) {
+      throw Error("非法的 Git 分支名称")
+    }
+
+    const pluginRoot = Path.join(this.workspaceRoot, "plugin")
+    await fs.mkdir(pluginRoot, { recursive: true })
+    const targetDir = Path.join(pluginRoot, pluginName)
+    if (fss.existsSync(targetDir)) {
+      throw Error(`插件目录 plugin/${pluginName} 已存在`)
+    }
+
+    let selectedBranch = opts.branch?.trim() || ""
+    if (!selectedBranch) {
+      // Probe prebuilt `lib` branch first (standard TRSSo precompiled TS plugin convention)
+      const probe = await execFileAsync("git", ["ls-remote", "--heads", url, "lib"], {
+        timeout: 20000,
+      }).catch(() => ({ stdout: "" }))
+      if (probe.stdout.includes("refs/heads/lib")) {
+        selectedBranch = "lib"
+      }
+    }
+
+    const cloneArgs = ["clone", "--depth", "1"]
+    if (selectedBranch) {
+      cloneArgs.push("--branch", selectedBranch, "--single-branch")
+    }
+    cloneArgs.push("--", url, targetDir)
+
+    await execFileAsync("git", cloneArgs, { timeout: 60000 })
+    const gitMeta = await this.inspectPluginGitMeta(targetDir)
+    const plugins = await this.listPlugins()
+    return {
+      pluginName,
+      branch: gitMeta.gitBranch || selectedBranch || "main",
+      plugins,
+    }
+  }
+
+  async updateGitPlugin(
+    name: string,
+  ): Promise<{ branch?: string; commit?: string; plugins: PluginSummaryDto[] }> {
+    const safeName = assertSafeSegment(name, "插件名")
+    let targetDir = ""
+    for (const dirName of ["plugin", "plugins"]) {
+      const candidate = Path.join(this.workspaceRoot, dirName, safeName)
+      if (fss.existsSync(Path.join(candidate, ".git"))) {
+        targetDir = candidate
+        break
+      }
+    }
+    if (!targetDir) throw Error(`插件 ${safeName} 不是通过 Git 克隆安装的仓库`)
+
+    await execFileAsync("git", ["-C", targetDir, "pull", "--ff-only"], { timeout: 60000 })
+    const gitMeta = await this.inspectPluginGitMeta(targetDir)
+    const plugins = await this.listPlugins()
+    return {
+      branch: gitMeta.gitBranch,
+      commit: gitMeta.gitCommit,
+      plugins,
+    }
   }
 
   async scaffoldPlugin(opts: {
@@ -1190,14 +1781,14 @@ export class WorkspaceCoordinator {
   async buildWorkspacePlugin(name: string): Promise<PluginSummaryDto[]> {
     assertSafeSegment(name, "插件名")
     if (!this.hostMods?.ProjectRegistry) throw Error("当前独立模式未加载宿主构建器")
-    const list = await this.hostMods.ProjectRegistry.refreshPlugins()
+    const list = await this.hostMods.ProjectRegistry.refreshPlugins(this.workspacePluginDirs())
     const target = list.find((p: any) => p.name === name)
     if (!target) throw Error(`未找到插件 ${name}`)
     await this.hostMods.ProjectRegistry.buildPlugin(target)
     return this.listPlugins()
   }
 
-  // ==================== Built-in Web TTY Chat Sandbox ====================
+  // ==================== Built-in Full-Event Web TTY Chat Sandbox ====================
 
   getTtyState(): TtyStateDto {
     return {
@@ -1206,7 +1797,14 @@ export class WorkspaceCoordinator {
       connectedClients: this.ttyImpl?.philia?.clients?.size ?? 0,
       botSelf: this.ttyImpl?.self ?? { id: "webui_bot", name: "Philia 测试机器人" },
       messages: this.ttyMessages.slice(-200),
+      pendingRequests: this.ttyPendingRequests.slice(-50),
     }
+  }
+
+  private appendTtyBubble(bubble: TtyMessageBubbleDto) {
+    this.ttyMessages.push(bubble)
+    if (this.ttyMessages.length > 300) this.ttyMessages.shift()
+    this.emit({ type: "tty_updated", tty: this.getTtyState() })
   }
 
   async startTtySandbox(): Promise<TtyStateDto> {
@@ -1230,13 +1828,13 @@ export class WorkspaceCoordinator {
     impl.user = { id: "20001", name: "测试开发者" }
     impl.group = { id: "80001", name: "Philia 插件测试群" }
 
-    // Intercept outbound bot sendMsg calls so replies stream directly into WebUI chat bubbles!
+    // 1. Intercept outbound bot sendMsg calls
     const origSendMsg = impl.handle.sendMsg.bind(impl.handle)
     impl.handle.sendMsg = async (req: any) => {
       const ret = await origSendMsg(req)
       const stored = impl.event_message_map.get(ret.id)
       const segs = Array.isArray(req.data) ? req.data : [req.data]
-      this.ttyMessages.push({
+      this.appendTtyBubble({
         id: ret.id,
         direction: "outbound",
         scene: req.scene === "group" ? "group" : "user",
@@ -1249,9 +1847,82 @@ export class WorkspaceCoordinator {
         segments: segs.map((s: any) => (typeof s === "string" ? { type: "text", data: s } : s)),
         timestamp: Date.now(),
       })
-      if (this.ttyMessages.length > 300) this.ttyMessages.shift()
-      this.emit({ type: "tty_updated", tty: this.getTtyState() })
       return ret
+    }
+
+    // 2. Intercept outbound bot delMsg (recall)
+    if (typeof impl.handle.delMsg === "function") {
+      const origDelMsg = impl.handle.delMsg.bind(impl.handle)
+      impl.handle.delMsg = async (req: any) => {
+        const targetId = typeof req === "string" ? req : String(req?.id ?? "")
+        const ret = await origDelMsg(req)
+        const msg = this.ttyMessages.find(m => m.id === targetId)
+        if (msg) msg.recalled = true
+        this.appendTtyBubble({
+          id: ulid(),
+          direction: "system",
+          scene: msg?.scene ?? "group",
+          senderId: impl.self.id,
+          senderName: impl.self.name,
+          summary: `机器人撤回了消息 (${targetId.slice(-6) || "unknown"})`,
+          segments: [],
+          timestamp: Date.now(),
+          systemKind: "recall",
+        })
+        return ret
+      }
+    }
+
+    // 3. Intercept outbound bot sendPoke
+    const origSendPoke =
+      typeof impl.handle.sendPoke === "function"
+        ? impl.handle.sendPoke.bind(impl.handle)
+        : async () => true
+    impl.handle.sendPoke = async (req: any) => {
+      const ret = await origSendPoke(req)
+      const scene = req?.scene === "group" ? "group" : "user"
+      const targetUser = req?.tid ?? req?.uid ?? req?.id ?? impl.user.id
+      this.appendTtyBubble({
+        id: ulid(),
+        direction: "system",
+        scene,
+        senderId: impl.self.id,
+        senderName: impl.self.name,
+        ...(scene === "group"
+          ? { groupId: req?.id ?? impl.group.id, groupName: impl.group.name }
+          : {}),
+        summary: `机器人戳了戳用户 ${targetUser}`,
+        segments: [],
+        timestamp: Date.now(),
+        systemKind: "poke",
+      })
+      return ret
+    }
+
+    // 4. Intercept outbound bot setRequest (approve / reject friend & group requests)
+    if (typeof impl.handle.setRequest === "function") {
+      const origSetRequest = impl.handle.setRequest.bind(impl.handle)
+      impl.handle.setRequest = async (req: any) => {
+        const reqId = String(req?.id ?? "")
+        const approve = req?.result !== false && req?.approve !== false
+        const pending = this.ttyPendingRequests.find(r => r.id === reqId)
+        if (pending) {
+          pending.status = approve ? "approved" : "rejected"
+        }
+        const ret = await origSetRequest(req).catch(() => true)
+        this.appendTtyBubble({
+          id: ulid(),
+          direction: "system",
+          scene: pending?.groupId ? "group" : "user",
+          senderId: impl.self.id,
+          senderName: impl.self.name,
+          summary: `机器人已${approve ? "同意" : "拒绝"}请求 (${pending?.requestType ?? "request"} #${reqId.slice(-6)})`,
+          segments: [],
+          timestamp: Date.now(),
+          systemKind: "request_handled",
+        })
+        return ret
+      }
     }
 
     await impl.start()
@@ -1314,7 +1985,31 @@ export class WorkspaceCoordinator {
         return { type: "reply", data: seg.targetId || "" }
       }
       if (seg.type === "image") {
-        return { type: "image", name: "sandbox.png", data: "url", url: seg.url || "" }
+        if (seg.base64Data) {
+          const cleanB64 = seg.base64Data.replace(/^data:[^;]+;base64,/, "")
+          if (cleanB64.length > 12 * 1024 * 1024) {
+            throw Error("上传图片大小超出沙盒限制 (最大 8MB)")
+          }
+          return {
+            type: "image",
+            name: seg.name || "upload.png",
+            mimeType: seg.mimeType || "image/png",
+            data: `base64://${cleanB64}`,
+          }
+        }
+        return { type: "image", name: seg.name || "sandbox.png", data: "url", url: seg.url || "" }
+      }
+      if (seg.type === "file") {
+        const cleanB64 = (seg.base64Data || "").replace(/^data:[^;]+;base64,/, "")
+        if (cleanB64.length > 12 * 1024 * 1024) {
+          throw Error("上传文件大小超出沙盒限制 (最大 8MB)")
+        }
+        return {
+          type: "file",
+          name: seg.name || "attachment.bin",
+          mimeType: seg.mimeType || "application/octet-stream",
+          data: cleanB64 ? `base64://${cleanB64}` : seg.url || "",
+        }
       }
       return { type: "text", data: seg.text ?? "" }
     })
@@ -1325,7 +2020,11 @@ export class WorkspaceCoordinator {
           ? s.data
           : s.type === "mention"
             ? `@${s.data === "all" ? "全体成员" : s.name}`
-            : `[${s.type}]`,
+            : s.type === "file"
+              ? `[文件: ${s.name}]`
+              : s.type === "image"
+                ? `[图片: ${s.name}]`
+                : `[${s.type}]`,
       )
       .join("")
 
@@ -1372,6 +2071,206 @@ export class WorkspaceCoordinator {
     this.emit({ type: "tty_updated", tty: state })
     return state
   }
+
+  async simulateTtySandboxEvent(input: TtySimulateEventInput): Promise<TtyStateDto> {
+    if (!this.ttyRunning || !this.ttyImpl) {
+      await this.startTtySandbox()
+    }
+    const impl = this.ttyImpl
+    const scene = input.scene ?? "group"
+    const senderId = input.senderId?.trim() || "20001"
+    const senderName = input.senderName?.trim() || "测试开发者"
+    const groupId = input.groupId?.trim() || "80001"
+    const groupName = input.groupName?.trim() || "Philia 插件测试群"
+    const nowSec = Math.floor(Date.now() / 1000)
+    const evId = ulid()
+
+    impl.user = { id: senderId, name: senderName }
+    impl.group = { id: groupId, name: groupName }
+
+    if (input.eventKind === "group_recall" || input.eventKind === "friend_recall") {
+      const targetMsg =
+        (input.messageId && this.ttyMessages.find(m => m.id === input.messageId)) ||
+        [...this.ttyMessages].reverse().find(m => m.direction === "inbound" && !m.recalled)
+      if (targetMsg) targetMsg.recalled = true
+      const targetMsgId = targetMsg?.id ?? input.messageId ?? ulid()
+      const recallScene = input.eventKind === "group_recall" ? "group" : "user"
+      const noticeEvent: Record<string, any> = {
+        id: evId,
+        type: "notice",
+        name: input.eventKind,
+        time: nowSec,
+        scene: recallScene,
+        user: { id: senderId, name: senderName },
+        operator: { id: senderId, name: senderName },
+        message_id: targetMsgId,
+        ...(recallScene === "group" ? { group: { id: groupId, name: groupName } } : {}),
+      }
+      await impl.event_handle.handle(noticeEvent)
+      this.appendTtyBubble({
+        id: evId,
+        direction: "system",
+        scene: recallScene,
+        senderId,
+        senderName,
+        ...(recallScene === "group" ? { groupId, groupName } : {}),
+        summary: `${senderName} 撤回了一条消息 (${targetMsgId.slice(-6)})`,
+        segments: [],
+        timestamp: Date.now(),
+        systemKind: "recall",
+      })
+      return this.getTtyState()
+    }
+
+    if (input.eventKind === "poke") {
+      const targetId = input.targetId?.trim() || impl.self.id
+      const noticeEvent: Record<string, any> = {
+        id: evId,
+        type: "notice",
+        name: scene === "group" ? "group_poke" : "friend_poke",
+        time: nowSec,
+        scene,
+        user: { id: senderId, name: senderName },
+        operator: { id: senderId, name: senderName },
+        target: { id: targetId, name: targetId === impl.self.id ? impl.self.name : targetId },
+        ...(scene === "group" ? { group: { id: groupId, name: groupName } } : {}),
+      }
+      await impl.event_handle.handle(noticeEvent)
+      this.appendTtyBubble({
+        id: evId,
+        direction: "system",
+        scene,
+        senderId,
+        senderName,
+        ...(scene === "group" ? { groupId, groupName } : {}),
+        summary: `${senderName} 戳了戳 ${targetId === impl.self.id ? impl.self.name : targetId}`,
+        segments: [],
+        timestamp: Date.now(),
+        systemKind: "poke",
+      })
+      return this.getTtyState()
+    }
+
+    if (input.eventKind === "group_member_increase") {
+      const noticeEvent: Record<string, any> = {
+        id: evId,
+        type: "notice",
+        name: "group_member_increase",
+        time: nowSec,
+        scene: "group",
+        user: { id: senderId, name: senderName },
+        operator: { id: senderId, name: senderName },
+        group: { id: groupId, name: groupName },
+      }
+      await impl.event_handle.handle(noticeEvent)
+      this.appendTtyBubble({
+        id: evId,
+        direction: "system",
+        scene: "group",
+        senderId,
+        senderName,
+        groupId,
+        groupName,
+        summary: `${senderName} (${senderId}) 加入了群聊 ${groupName}`,
+        segments: [],
+        timestamp: Date.now(),
+        systemKind: "member_increase",
+      })
+      return this.getTtyState()
+    }
+
+    if (
+      input.eventKind === "friend_request" ||
+      input.eventKind === "group_add_request" ||
+      input.eventKind === "group_invite_request"
+    ) {
+      const reqType =
+        input.eventKind === "friend_request"
+          ? "friend"
+          : input.eventKind === "group_add_request"
+            ? "group_add"
+            : "group_invite"
+      const reqScene = reqType === "friend" ? "user" : "group"
+      const comment = input.comment?.trim() || "请求通过验证"
+      const reqEvent: Record<string, any> = {
+        id: evId,
+        type: "request",
+        name: reqType,
+        time: nowSec,
+        scene: reqScene,
+        user: { id: senderId, name: senderName },
+        comment,
+        ...(reqScene === "group" ? { group: { id: groupId, name: groupName } } : {}),
+      }
+      impl.event_request_map?.set?.(evId, reqEvent)
+      this.ttyPendingRequests.push({
+        id: evId,
+        requestType: reqType,
+        senderId,
+        senderName,
+        ...(reqScene === "group" ? { groupId, groupName } : {}),
+        comment,
+        status: "pending",
+        timestamp: Date.now(),
+      })
+      await impl.event_handle.handle(reqEvent)
+      const labelMap = {
+        friend: "好友添加申请",
+        group_add: "加群验证申请",
+        group_invite: "邀请机器人入群申请",
+      }
+      this.appendTtyBubble({
+        id: evId,
+        direction: "system",
+        scene: reqScene,
+        senderId,
+        senderName,
+        ...(reqScene === "group" ? { groupId, groupName } : {}),
+        summary: `[${labelMap[reqType]}] ${senderName}: ${comment}`,
+        segments: [],
+        timestamp: Date.now(),
+        systemKind: "request",
+      })
+      return this.getTtyState()
+    }
+
+    if (input.eventKind === "button_callback") {
+      const cbData = input.callbackData ?? ""
+      this.appendTtyBubble({
+        id: ulid(),
+        direction: "system",
+        scene,
+        senderId,
+        senderName,
+        ...(scene === "group" ? { groupId, groupName } : {}),
+        summary: `${senderName} 点击了交互按钮回调: ${cbData}`,
+        segments: [],
+        timestamp: Date.now(),
+        systemKind: "callback",
+      })
+      return this.sendTtySandboxMessage({
+        scene,
+        senderId,
+        senderName,
+        groupId,
+        groupName,
+        segments: [{ type: "text", text: cbData }],
+      })
+    }
+
+    return this.getTtyState()
+  }
+}
+
+function stripUnresolvedSecretMasks(obj: any): any {
+  if (Array.isArray(obj)) return obj.map(stripUnresolvedSecretMasks)
+  if (!obj || typeof obj !== "object") return obj
+  const out: Record<string, any> = {}
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === SECRET_MASK) continue
+    out[k] = stripUnresolvedSecretMasks(v)
+  }
+  return out
 }
 
 function writeRedactedYamlPreview(rawText: string, redactedObj: Record<string, any>): string {
@@ -1382,8 +2281,8 @@ function writeRedactedYamlPreview(rawText: string, redactedObj: Record<string, a
       if (!red || typeof red !== "object" || Array.isArray(red)) return
       for (const [k, v] of Object.entries(red)) {
         const nextPath = [...path, k]
-        if (v === "••••••••" && cur?.[k] !== undefined) {
-          doc.setIn(nextPath, "••••••••")
+        if (v === SECRET_MASK && cur?.[k] !== undefined) {
+          doc.setIn(nextPath, SECRET_MASK)
         } else if (v && typeof v === "object" && !Array.isArray(v)) {
           syncSecrets(cur?.[k], v, nextPath)
         }

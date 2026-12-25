@@ -1,5 +1,7 @@
+import crypto from "node:crypto"
 import fss from "node:fs"
 import net from "node:net"
+import os from "node:os"
 import Path from "node:path"
 import { pathToFileURL } from "node:url"
 import zlib from "node:zlib"
@@ -64,8 +66,6 @@ export async function tryLoadHostPhilia(workspaceRoot: string): Promise<HostPhil
   return null
 }
 
-// Standalone Philia Socket v1 (uint32BE length + uint32BE CRC32 + JSON) RPC client
-// Wire-compatible with both TRSSo/Philia and TRSSo/philia-rs Manager sockets
 function encodeJsonCrc32Frame(obj: unknown): Buffer {
   const jsonBuf = Buffer.from(JSON.stringify(obj), "utf8")
   const crc = Buffer.allocUnsafe(4)
@@ -93,15 +93,41 @@ class StandaloneFrameDecoder {
   }
 }
 
-function resolvePlatformIpcEndpoint(socketFilePath: string): string {
+export function computeOverlongUdsCandidates(socketFilePath: string): string[] {
+  const abs = Path.resolve(socketFilePath)
+  if (process.platform === "win32") return []
+  const digest24 = crypto.createHash("sha256").update(abs, "utf8").digest("hex").slice(0, 24)
+  const fileName = `philia-ipc-${digest24}.sock`
+  const dirs = new Set([os.tmpdir(), "/tmp"])
+  return [...dirs].map(d => Path.join(d, fileName))
+}
+
+function resolvePlatformIpcCandidates(socketFilePath: string): string[] {
   const abs = Path.resolve(socketFilePath)
   if (process.platform === "win32") {
-    return abs.startsWith("\\\\") ? abs : `\\\\?\\pipe\\${abs}`
+    return [abs.startsWith("\\") ? abs : `\\?pipe\${abs}`]
   }
+  const out: string[] = []
   if (process.platform === "linux") {
-    return `\0${abs}`
+    if (Buffer.byteLength(abs, "utf8") <= 107) {
+      out.push(`\0${abs}`)
+    }
+    for (const fb of computeOverlongUdsCandidates(abs)) {
+      if (fss.existsSync(fb)) out.push(fb)
+    }
+    if (fss.existsSync(abs)) out.push(abs)
+    for (const fb of computeOverlongUdsCandidates(abs)) {
+      if (!out.includes(fb)) out.push(fb)
+    }
+    return out
   }
-  return abs
+  if (Buffer.byteLength(abs, "utf8") <= 103) {
+    out.push(abs)
+  }
+  for (const fb of computeOverlongUdsCandidates(abs)) {
+    if (!out.includes(fb)) out.push(fb)
+  }
+  return out
 }
 
 export async function connectManagerRpc(
@@ -110,42 +136,46 @@ export async function connectManagerRpc(
 ): Promise<ManagerRpcConnection> {
   const managerTarget = Path.join(Path.resolve(projectDir), "Manager")
 
-  if (hostMods?.SocketMod && hostMods?.LoggerMod && hostMods?.ProtocolCommonMod) {
+  if (
+    hostMods?.SocketMod &&
+    hostMods?.LoggerMod &&
+    hostMods?.ProtocolCommonMod &&
+    Buffer.byteLength(Path.resolve(managerTarget), "utf8") <= 107
+  ) {
     const logger = hostMods.LoggerMod.getLogger("WEBUI-RPC")
     const client = new hostMods.SocketMod.Client(logger, {}, { reconnect: false })
     try {
       await client.connect(managerTarget, 0)
-    } catch (err) {
+      const closeListeners: Array<() => void> = []
+      client.closed_fn = () => {
+        for (const fn of closeListeners) fn()
+      }
+      return {
+        get open() {
+          return Boolean(client.open)
+        },
+        call<T = any>(method: string, params?: unknown): Promise<T> {
+          return client.request(method, params)
+        },
+        onPush(method: string, handler: (payload: any) => void) {
+          client.handle.set(method, handler)
+        },
+        offPush(method: string) {
+          client.handle.del(method)
+        },
+        onClose(cb: () => void) {
+          closeListeners.push(cb)
+        },
+        async close() {
+          await client.close().catch(() => {})
+        },
+      }
+    } catch {
       client.forceClose?.()
-      throw err
-    }
-    const closeListeners: Array<() => void> = []
-    client.closed_fn = () => {
-      for (const fn of closeListeners) fn()
-    }
-    return {
-      get open() {
-        return Boolean(client.open)
-      },
-      call<T = any>(method: string, params?: unknown): Promise<T> {
-        return client.request(method, params)
-      },
-      onPush(method: string, handler: (payload: any) => void) {
-        client.handle.set(method, handler)
-      },
-      offPush(method: string) {
-        client.handle.del(method)
-      },
-      onClose(cb: () => void) {
-        closeListeners.push(cb)
-      },
-      async close() {
-        await client.close().catch(() => {})
-      },
+      // Fall through to standalone candidate probe (handles philia-rs filesystem / overlong UDS)
     }
   }
 
-  // Standalone fallback (connects to Linux abstract UDS, Unix filesystem UDS, or Windows Named Pipe)
   const tryConnect = (endpoint: string) =>
     new Promise<net.Socket>((resolve, reject) => {
       const sock = net.createConnection(endpoint)
@@ -160,17 +190,21 @@ export async function connectManagerRpc(
       })
     })
 
-  let sock: net.Socket
-  try {
-    sock = await tryConnect(resolvePlatformIpcEndpoint(managerTarget))
-  } catch (err) {
-    if (process.platform === "linux" && fss.existsSync(managerTarget)) {
-      sock = await tryConnect(Path.resolve(managerTarget))
-    } else {
-      throw err
+  let sock: net.Socket | undefined
+  let lastErr: unknown
+  for (const endpoint of resolvePlatformIpcCandidates(managerTarget)) {
+    try {
+      sock = await tryConnect(endpoint)
+      break
+    } catch (err) {
+      lastErr = err
     }
   }
+  if (!sock) {
+    throw (lastErr as Error) ?? Error("Unable to connect to Manager socket")
+  }
 
+  const activeSock = sock
   const decoder = new StandaloneFrameDecoder()
   const pushHandlers = new Map<string, (payload: any) => void>()
   const closeListeners: Array<() => void> = []
@@ -181,7 +215,7 @@ export async function connectManagerRpc(
   let isOpen = true
 
   const sendJsonCrc32Frame = (obj: unknown) => {
-    sock.write(encodeJsonCrc32Frame(obj))
+    activeSock.write(encodeJsonCrc32Frame(obj))
   }
 
   const handshakeDone = new Promise<void>((resolve, reject) => {
@@ -195,7 +229,7 @@ export async function connectManagerRpc(
     sendJsonCrc32Frame(meta)
 
     let gotPeerMeta = false
-    sock.on("data", (chunk: Buffer) => {
+    activeSock.on("data", (chunk: Buffer) => {
       decoder.push(chunk)
       let frame: Buffer | null
       while ((frame = decoder.nextFrame()) !== null) {
@@ -214,7 +248,6 @@ export async function connectManagerRpc(
         } catch {
           continue
         }
-        // Philia EStatus: 0 = Request, 1 = Response, 2 = Async ACK, 3 = Error
         if (msg.code === 0 && typeof msg.name === "string") {
           const fn = pushHandlers.get(msg.name)
           try {
@@ -237,7 +270,6 @@ export async function connectManagerRpc(
           pending.delete(msg.id)
           p.resolve(msg.data)
         } else if (msg.code === 2 && pending.has(msg.id)) {
-          // Async ACK: extend timeout while remote handler awaits
           const p = pending.get(msg.id)!
           clearTimeout(p.timer)
           p.timer = setTimeout(() => {
@@ -252,8 +284,8 @@ export async function connectManagerRpc(
         }
       }
     })
-    sock.once("error", reject)
-    sock.once("close", () => {
+    activeSock.once("error", reject)
+    activeSock.once("close", () => {
       isOpen = false
       for (const [, p] of pending) {
         clearTimeout(p.timer)
@@ -298,17 +330,17 @@ export async function connectManagerRpc(
     },
     async close() {
       isOpen = false
-      if (sock.destroyed) return
+      if (activeSock.destroyed) return
       await new Promise<void>(resolve => {
         const timer = setTimeout(() => {
-          sock.destroy()
+          activeSock.destroy()
           resolve()
         }, 500)
-        sock.once("close", () => {
+        activeSock.once("close", () => {
           clearTimeout(timer)
           resolve()
         })
-        sock.end()
+        activeSock.end()
       })
     },
   }

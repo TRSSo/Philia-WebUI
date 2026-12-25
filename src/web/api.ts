@@ -2,15 +2,20 @@ import type {
   LogFileCategoryDto,
   LoggerEventDto,
   NoticeDto,
+  PluginMarketCatalogItemDto,
   PluginSummaryDto,
   ProjectConfigResponseDto,
   ProjectKind,
+  ProjectMetricsDto,
   ProjectSummaryDto,
   ProjectTemplateDto,
   SchemaBundleDto,
+  SubPluginInfoDto,
   TopologyGraphDto,
   TtySegmentInput,
+  TtySimulateEventInput,
   TtyStateDto,
+  WorkspaceBackupBundleDto,
 } from "../shared/types.js"
 
 export class ApiError extends Error {
@@ -82,6 +87,19 @@ export const api = {
       `/api/v1/schemas/${kind}/${encodeURIComponent(typeName)}`,
     ),
 
+  exportWorkspaceBackup: async () =>
+    (await requestJson<{ ok: true; bundle: WorkspaceBackupBundleDto }>("/api/v1/workspace/backup"))
+      .bundle,
+
+  importWorkspaceBackup: (bundle: WorkspaceBackupBundleDto, overwrite = true) =>
+    requestJson<{ ok: true; imported: string[]; skipped: string[] }>(
+      "/api/v1/workspace/backup/import",
+      {
+        method: "POST",
+        body: JSON.stringify({ bundle, overwrite }),
+      },
+    ),
+
   getProjects: async () =>
     (await requestJson<{ ok: true; projects: ProjectSummaryDto[] }>("/api/v1/projects")).projects,
 
@@ -98,6 +116,45 @@ export const api = {
         body: JSON.stringify(payload),
       })
     ).project,
+
+  getProjectMetrics: async (kind: ProjectKind, name: string) =>
+    (
+      await requestJson<{ ok: true; metrics: ProjectMetricsDto | null }>(
+        `/api/v1/projects/${kind}/${encodeURIComponent(name)}/metrics`,
+      )
+    ).metrics,
+
+  getProjectSubPlugins: async (kind: ProjectKind, name: string) =>
+    (
+      await requestJson<{ ok: true; subPlugins: SubPluginInfoDto[] }>(
+        `/api/v1/projects/${kind}/${encodeURIComponent(name)}/subplugins`,
+      )
+    ).subPlugins,
+
+  toggleProjectSubPlugin: async (
+    kind: ProjectKind,
+    name: string,
+    payload: { id?: string; name?: string; enabled: boolean },
+  ) =>
+    (
+      await requestJson<{ ok: true; subPlugins: SubPluginInfoDto[] }>(
+        `/api/v1/projects/${kind}/${encodeURIComponent(name)}/subplugins/toggle`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      )
+    ).subPlugins,
+
+  reloadProjectSubPlugins: async (kind: ProjectKind, name: string) =>
+    (
+      await requestJson<{ ok: true; subPlugins: SubPluginInfoDto[] }>(
+        `/api/v1/projects/${kind}/${encodeURIComponent(name)}/subplugins/reload`,
+        {
+          method: "POST",
+        },
+      )
+    ).subPlugins,
 
   getProjectConfig: (kind: ProjectKind, name: string) =>
     requestJson<{ ok: true } & ProjectConfigResponseDto>(
@@ -217,6 +274,34 @@ export const api = {
   getPlugins: async () =>
     (await requestJson<{ ok: true; plugins: PluginSummaryDto[] }>("/api/v1/plugins")).plugins,
 
+  getPluginMarket: async () =>
+    (
+      await requestJson<{ ok: true; catalog: PluginMarketCatalogItemDto[] }>(
+        "/api/v1/plugins/market",
+      )
+    ).catalog,
+
+  installGitPlugin: (payload: { repoUrl: string; name?: string; branch?: string }) =>
+    requestJson<{
+      ok: true
+      pluginName: string
+      branch: string
+      plugins: PluginSummaryDto[]
+    }>("/api/v1/plugins/install-git", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateGitPlugin: (name: string) =>
+    requestJson<{
+      ok: true
+      branch?: string
+      commit?: string
+      plugins: PluginSummaryDto[]
+    }>(`/api/v1/plugins/${encodeURIComponent(name)}/update-git`, {
+      method: "POST",
+    }),
+
   scaffoldPlugin: async (name: string, runtime: "typescript" | "rust") =>
     (
       await requestJson<{ ok: true; plugins: PluginSummaryDto[] }>("/api/v1/plugins/scaffold", {
@@ -261,6 +346,14 @@ export const api = {
   }) =>
     (
       await requestJson<{ ok: true; tty: TtyStateDto }>("/api/v1/tty/send", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      })
+    ).tty,
+
+  simulateTtyEvent: async (payload: TtySimulateEventInput) =>
+    (
+      await requestJson<{ ok: true; tty: TtyStateDto }>("/api/v1/tty/event", {
         method: "POST",
         body: JSON.stringify(payload),
       })

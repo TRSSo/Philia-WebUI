@@ -1,21 +1,124 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Hammer, PackagePlus, Plus, Puzzle } from "lucide-react"
-import { useState } from "react"
+import {
+  CheckCircle2,
+  DownloadCloud,
+  GitBranch,
+  Hammer,
+  Layers,
+  PackagePlus,
+  Plus,
+  Puzzle,
+  RefreshCw,
+} from "lucide-react"
+import { useEffect, useState } from "react"
 import { api } from "./api.js"
-import { Badge, Button, Card, Input, RuntimeBadge } from "./ui.js"
+import { Badge, Button, Card, Input, RuntimeBadge, SwitchToggle } from "./ui.js"
 import { useUiStore } from "./ui-store.js"
 
 export function PluginManagerView() {
   const queryClient = useQueryClient()
+  const projects = useUiStore(s => s.projects)
   const openCreateModal = useUiStore(s => s.openCreateModal)
   const pushToast = useUiStore(s => s.pushToast)
 
   const [newName, setNewName] = useState("")
   const [newRuntime, setNewRuntime] = useState<"typescript" | "rust">("typescript")
+  const [customGitUrl, setCustomGitUrl] = useState("")
+  const [customGitBranch, setCustomGitBranch] = useState("")
+
+  const runningApps = projects.filter(
+    p => p.kind === "app" && (p.state === "RUNNING_CLEAN" || p.state === "RUNNING_DIRTY"),
+  )
+  const [selectedRunningApp, setSelectedRunningApp] = useState<string>("")
+
+  useEffect(() => {
+    if (!selectedRunningApp && runningApps[0]) {
+      setSelectedRunningApp(runningApps[0].instanceName)
+    } else if (
+      selectedRunningApp &&
+      !runningApps.some(a => a.instanceName === selectedRunningApp)
+    ) {
+      setSelectedRunningApp(runningApps[0]?.instanceName ?? "")
+    }
+  }, [runningApps, selectedRunningApp])
 
   const pluginsQuery = useQuery({
     queryKey: ["plugins"],
     queryFn: () => api.getPlugins(),
+  })
+
+  const marketQuery = useQuery({
+    queryKey: ["plugin-market"],
+    queryFn: () => api.getPluginMarket(),
+  })
+
+  const subPluginsQuery = useQuery({
+    queryKey: ["subplugins", selectedRunningApp],
+    queryFn: () => api.getProjectSubPlugins("app", selectedRunningApp),
+    enabled: Boolean(selectedRunningApp),
+    retry: false,
+  })
+
+  const installGitMutation = useMutation({
+    mutationFn: (payload: { repoUrl: string; branch?: string }) => api.installGitPlugin(payload),
+    onSuccess: res => {
+      queryClient.setQueryData(["plugins"], res.plugins)
+      queryClient.invalidateQueries({ queryKey: ["plugin-market"] })
+      queryClient.invalidateQueries({ queryKey: ["templates"] })
+      setCustomGitUrl("")
+      setCustomGitBranch("")
+      pushToast({
+        tone: "success",
+        title: `已从 Git 安装插件 ${res.pluginName}`,
+        detail: `检出分支: ${res.branch}`,
+      })
+    },
+    onError: err => {
+      pushToast({ tone: "error", title: "Git 安装插件失败", detail: (err as Error).message })
+    },
+  })
+
+  const updateGitMutation = useMutation({
+    mutationFn: (name: string) => api.updateGitPlugin(name),
+    onSuccess: (res, name) => {
+      queryClient.setQueryData(["plugins"], res.plugins)
+      queryClient.invalidateQueries({ queryKey: ["templates"] })
+      pushToast({
+        tone: "success",
+        title: `插件 ${name} 已拉取最新提交`,
+        detail: res.commit ? `${res.branch ?? "HEAD"} @ ${res.commit}` : undefined,
+      })
+    },
+    onError: err => {
+      pushToast({ tone: "error", title: "更新 Git 插件失败", detail: (err as Error).message })
+    },
+  })
+
+  const toggleSubPluginMutation = useMutation({
+    mutationFn: (payload: { id: string; enabled: boolean }) =>
+      api.toggleProjectSubPlugin("app", selectedRunningApp, payload),
+    onSuccess: list => {
+      queryClient.setQueryData(["subplugins", selectedRunningApp], list)
+      pushToast({ tone: "success", title: "子插件启用状态已即时生效" })
+    },
+    onError: err => {
+      pushToast({ tone: "error", title: "切换子插件状态失败", detail: (err as Error).message })
+    },
+  })
+
+  const reloadSubPluginsMutation = useMutation({
+    mutationFn: () => api.reloadProjectSubPlugins("app", selectedRunningApp),
+    onSuccess: list => {
+      queryClient.setQueryData(["subplugins", selectedRunningApp], list)
+      pushToast({
+        tone: "success",
+        title: "已完成子插件热重载",
+        detail: `当前共挂载 ${list.length} 个子插件模块`,
+      })
+    },
+    onError: err => {
+      pushToast({ tone: "error", title: "子插件热重载失败", detail: (err as Error).message })
+    },
   })
 
   const scaffoldMutation = useMutation({
@@ -52,9 +155,190 @@ export function PluginManagerView() {
   })
 
   const plugins = pluginsQuery.data ?? []
+  const catalog = marketQuery.data ?? []
+  const subPlugins = subPluginsQuery.data ?? []
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
+      {/* 1. Official Git Plugin Market & Custom HTTPS Git Installer */}
+      <Card className="p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold flex items-center gap-2">
+              <DownloadCloud className="w-4 h-4 text-indigo-500" />
+              官方精选插件市场与 Git 仓库一键安装
+            </h2>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              自动探测预编译 <code className="font-mono">lib</code>{" "}
+              分支（免本地编译开箱即用），支持任意 HTTPS Git 插件源安装与在线拉取更新。
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          {catalog.map(item => (
+            <div
+              key={item.id}
+              className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/50 p-3.5 flex flex-col justify-between gap-3"
+            >
+              <div className="space-y-1.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="text-sm font-semibold">{item.name}</div>
+                  <RuntimeBadge runtime={item.runtime} />
+                </div>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">{item.description}</p>
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-zinc-200/80 dark:border-zinc-800/80">
+                <div className="flex gap-1">
+                  {item.kinds.map(k => (
+                    <Badge key={k} tone="indigo">
+                      {k === "impl" ? "Impl" : "App"}
+                    </Badge>
+                  ))}
+                </div>
+                {item.installed ? (
+                  <Badge tone="emerald">
+                    <CheckCircle2 className="w-3 h-3" />
+                    已安装
+                  </Badge>
+                ) : (
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    loading={installGitMutation.isPending}
+                    onClick={() => installGitMutation.mutate({ repoUrl: item.repoUrl })}
+                  >
+                    <DownloadCloud className="w-3.5 h-3.5" />
+                    一键安装
+                  </Button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-800">
+          <div className="flex-1 min-w-[240px]">
+            <Input
+              placeholder="输入第三方 HTTPS Git 插件仓库地址 (如 https://github.com/org/philia-plugin.git)..."
+              value={customGitUrl}
+              onChange={e => setCustomGitUrl(e.target.value)}
+            />
+          </div>
+          <div className="w-40">
+            <Input
+              placeholder="指定分支 (默认自动探测 lib)"
+              value={customGitBranch}
+              onChange={e => setCustomGitBranch(e.target.value)}
+            />
+          </div>
+          <Button
+            size="md"
+            variant="secondary"
+            disabled={!customGitUrl.trim()}
+            loading={installGitMutation.isPending}
+            onClick={() =>
+              installGitMutation.mutate({
+                repoUrl: customGitUrl.trim(),
+                ...(customGitBranch.trim() ? { branch: customGitBranch.trim() } : {}),
+              })
+            }
+          >
+            <DownloadCloud className="w-4 h-4" />
+            克隆安装
+          </Button>
+        </div>
+      </Card>
+
+      {/* 2. Running App Sub-Plugin Inspector (Toggle & Hot-Reload) */}
+      <Card className="p-4 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold flex items-center gap-2">
+              <Layers className="w-4 h-4 text-emerald-500" />
+              运行中应用实例 · 子插件开关与零停机热重载
+            </h2>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              实时透视正在运行的 TS / Rust
+              应用实例内部挂载的所有子插件（命令、事件钩子、中间件与定时任务），支持动态启停与 ESM
+              缓存穿透热重载。
+            </p>
+          </div>
+
+          {runningApps.length > 0 && (
+            <div className="flex items-center gap-2">
+              <select
+                value={selectedRunningApp}
+                onChange={e => setSelectedRunningApp(e.target.value)}
+                className="h-8 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 text-xs font-medium"
+              >
+                {runningApps.map(a => (
+                  <option key={a.instanceName} value={a.instanceName}>
+                    App/{a.instanceName} ({a.typeName})
+                  </option>
+                ))}
+              </select>
+              <Button
+                size="xs"
+                variant="outline"
+                loading={reloadSubPluginsMutation.isPending}
+                onClick={() => reloadSubPluginsMutation.mutate()}
+              >
+                <RefreshCw className="w-3 h-3" />
+                热重载子插件
+              </Button>
+            </div>
+          )}
+        </div>
+
+        {runningApps.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-zinc-300 dark:border-zinc-800 p-5 text-center text-xs text-zinc-400">
+            当前暂无处于运行中的 App 应用实例。启动任意基于 PluginManager
+            的应用实例后即可在此动态开关或热重载子插件。
+          </div>
+        ) : subPluginsQuery.isError ? (
+          <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-4 text-xs text-zinc-500">
+            当前实例 ({selectedRunningApp}) 为纯协议桥接器或未挂载子插件管理器。
+          </div>
+        ) : subPlugins.length === 0 ? (
+          <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-4 text-xs text-zinc-500">
+            该应用实例当前未注册任何子插件模块。
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {subPlugins.map(sp => (
+              <div
+                key={sp.id}
+                className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/60 dark:bg-zinc-950/50 p-3 flex items-start justify-between gap-3"
+              >
+                <div className="space-y-1.5 min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-semibold truncate">{sp.name}</span>
+                    <Badge tone="neutral">优先级 {sp.priority}</Badge>
+                    {sp.hotReloadable && <Badge tone="sky">支持热重载</Badge>}
+                  </div>
+                  {sp.desc && <div className="text-xs text-zinc-500">{sp.desc}</div>}
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    <Badge tone="indigo">命令 {sp.commands.length}</Badge>
+                    <Badge tone="neutral">事件钩子 {sp.eventCount}</Badge>
+                    <Badge tone="neutral">中间件 {sp.middlewareCount}</Badge>
+                    {sp.scheduleCount > 0 && <Badge tone="amber">定时 {sp.scheduleCount}</Badge>}
+                  </div>
+                </div>
+                <SwitchToggle
+                  checked={sp.enabled}
+                  disabled={toggleSubPluginMutation.isPending}
+                  onCheckedChange={enabled =>
+                    toggleSubPluginMutation.mutate({ id: sp.id, enabled })
+                  }
+                />
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+
+      {/* 3. Scaffold Generator & Installed Workspace Plugins */}
       <Card className="p-4 flex flex-wrap items-end justify-between gap-4">
         <div className="space-y-1">
           <h2 className="text-sm font-semibold flex items-center gap-2">
@@ -101,8 +385,7 @@ export function PluginManagerView() {
           <Puzzle className="w-8 h-8 text-zinc-400 mx-auto" />
           <div className="text-sm font-medium">plugin/ 目录下暂未发现外部插件仓库</div>
           <p className="text-xs text-zinc-500">
-            可通过上方脚手架快速新建，或将现有插件克隆到工作区{" "}
-            <code className="font-mono">plugin/</code> 目录。
+            可通过上方插件市场一键安装，或使用脚手架快速初始化新插件。
           </p>
         </Card>
       ) : (
@@ -135,10 +418,28 @@ export function PluginManagerView() {
                   ) : (
                     <Badge tone="amber">尚未编译</Badge>
                   )}
+                  {plugin.gitBranch && (
+                    <Badge tone="neutral">
+                      <GitBranch className="w-3 h-3" />
+                      {plugin.gitBranch}
+                      {plugin.gitCommit ? `@${plugin.gitCommit}` : ""}
+                    </Badge>
+                  )}
                 </div>
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-800">
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-800">
+                {plugin.gitRemoteUrl && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    loading={updateGitMutation.isPending}
+                    onClick={() => updateGitMutation.mutate(plugin.name)}
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    拉取更新
+                  </Button>
+                )}
                 <Button
                   size="sm"
                   variant="outline"

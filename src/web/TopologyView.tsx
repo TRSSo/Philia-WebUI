@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { AlertTriangle, Link2, Settings2, Unlink } from "lucide-react"
+import { AlertTriangle, Link2, Radio, Settings2, Unlink } from "lucide-react"
 import { useState } from "react"
 import type { TopologyNodeDto } from "../shared/types.js"
 import { api } from "./api.js"
@@ -12,6 +12,7 @@ const HEADER_OFFSET = 28
 export function TopologyView() {
   const queryClient = useQueryClient()
   const selectProject = useUiStore(s => s.selectProject)
+  const setSnifferProjectKey = useUiStore(s => s.setSnifferProjectKey)
   const pushToast = useUiStore(s => s.pushToast)
   const [selectedImplName, setSelectedImplName] = useState<string | null>(null)
 
@@ -69,7 +70,8 @@ export function TopologyView() {
         <div>
           <h2 className="text-sm font-semibold">实现端 (Impl) ↔ 应用端 (App) 双列 RPC 拓扑编排</h2>
           <p className="text-xs text-zinc-500 dark:text-zinc-400">
-            先点击左侧任一实现端节点，再点击右侧应用端节点即可自动写入 Socket / WebSocket 连接配置。
+            点击左侧实现端再点右侧应用端即可自动配对；点击中间连线胶囊或节点雷达图标可直接打开实时
+            RPC 抓包抽屉。
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -105,7 +107,6 @@ export function TopologyView() {
 
       <Card className="p-5 overflow-x-auto">
         <div className="min-w-[780px] grid grid-cols-[270px_1fr_270px] items-start gap-2">
-          {/* Left Column: Impl Nodes */}
           <div className="space-y-4">
             <div className="text-xs font-semibold uppercase tracking-wider text-zinc-500 px-1">
               Impl 实现端协议适配器 ({graph.implNodes.length})
@@ -125,6 +126,7 @@ export function TopologyView() {
                       prev === node.instanceName ? null : node.instanceName,
                     )
                   }
+                  onOpenSniffer={() => setSnifferProjectKey(node.key)}
                   onOpenConfig={() =>
                     selectProject({ kind: "impl", instanceName: node.instanceName }, "config")
                   }
@@ -133,7 +135,6 @@ export function TopologyView() {
             )}
           </div>
 
-          {/* Center SVG Bézier Canvas */}
           <div className="relative pt-7">
             <svg
               viewBox={`0 0 300 ${svgHeight}`}
@@ -160,7 +161,11 @@ export function TopologyView() {
                 const d = `M 4 ${y1} C 130 ${y1}, 170 ${y2}, 296 ${y2}`
                 const midY = (y1 + y2) / 2
                 return (
-                  <g key={edge.id}>
+                  <g
+                    key={edge.id}
+                    className="cursor-pointer"
+                    onClick={() => setSnifferProjectKey(edge.clientKey)}
+                  >
                     <path
                       d={d}
                       fill="none"
@@ -171,12 +176,12 @@ export function TopologyView() {
                     <circle cx={4} cy={y1} r={4} fill="#6366f1" />
                     <circle cx={296} cy={y2} r={4} fill="#10b981" />
                     <rect
-                      x={96}
+                      x={88}
                       y={midY - 12}
-                      width={108}
+                      width={124}
                       height={24}
                       rx={12}
-                      className="fill-zinc-900 stroke-zinc-700"
+                      className="fill-zinc-900 stroke-zinc-700 hover:stroke-emerald-400 transition"
                     />
                     <text
                       x={150}
@@ -184,7 +189,7 @@ export function TopologyView() {
                       textAnchor="middle"
                       className="fill-zinc-200 text-[10px] font-mono"
                     >
-                      {edge.transport}
+                      {edge.transport} · 抓包
                     </text>
                   </g>
                 )
@@ -192,7 +197,6 @@ export function TopologyView() {
             </svg>
           </div>
 
-          {/* Right Column: App Nodes */}
           <div className="space-y-4">
             <div className="text-xs font-semibold uppercase tracking-wider text-zinc-500 px-1">
               App 应用端业务插件 ({graph.appNodes.length})
@@ -215,6 +219,7 @@ export function TopologyView() {
                       })
                     }
                   }}
+                  onOpenSniffer={() => setSnifferProjectKey(node.key)}
                   onOpenConfig={() =>
                     selectProject({ kind: "app", instanceName: node.instanceName }, "config")
                   }
@@ -224,7 +229,6 @@ export function TopologyView() {
           </div>
         </div>
 
-        {/* Active Edge List for explicit Unlink management */}
         {graph.edges.length > 0 && (
           <div className="mt-6 pt-4 border-t border-zinc-200 dark:border-zinc-800 space-y-2">
             <div className="text-xs font-semibold text-zinc-500">已配置连接明细</div>
@@ -242,20 +246,30 @@ export function TopologyView() {
                       客户端: {edge.clientKey} · {edge.transport} ({edge.rawPath})
                     </div>
                   </div>
-                  <Button
-                    size="xs"
-                    variant="danger"
-                    loading={unlinkMutation.isPending}
-                    onClick={() =>
-                      unlinkMutation.mutate({
-                        clientKey: edge.clientKey,
-                        rawPath: edge.rawPath,
-                      })
-                    }
-                  >
-                    <Unlink className="w-3 h-3" />
-                    断开
-                  </Button>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => setSnifferProjectKey(edge.clientKey)}
+                    >
+                      <Radio className="w-3 h-3 text-emerald-500" />
+                      抓包
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="danger"
+                      loading={unlinkMutation.isPending}
+                      onClick={() =>
+                        unlinkMutation.mutate({
+                          clientKey: edge.clientKey,
+                          rawPath: edge.rawPath,
+                        })
+                      }
+                    >
+                      <Unlink className="w-3 h-3" />
+                      断开
+                    </Button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -271,14 +285,17 @@ function TopologyNodeCard({
   selected,
   linkTargetReady,
   onSelect,
+  onOpenSniffer,
   onOpenConfig,
 }: {
   node: TopologyNodeDto
   selected?: boolean
   linkTargetReady?: boolean
   onSelect: () => void
+  onOpenSniffer: () => void
   onOpenConfig: () => void
 }) {
+  const isRunning = node.state === "RUNNING_CLEAN" || node.state === "RUNNING_DIRTY"
   return (
     <div
       onClick={onSelect}
@@ -297,17 +314,32 @@ function TopologyNodeCard({
             {node.typeName} · {node.rpcType} ({node.rpcRole})
           </div>
         </div>
-        <button
-          type="button"
-          onClick={e => {
-            e.stopPropagation()
-            onOpenConfig()
-          }}
-          className="text-zinc-400 hover:text-indigo-500 p-1 cursor-pointer"
-          title="编辑此节点配置"
-        >
-          <Settings2 className="w-3.5 h-3.5" />
-        </button>
+        <div className="flex items-center gap-0.5">
+          {isRunning && (
+            <button
+              type="button"
+              onClick={e => {
+                e.stopPropagation()
+                onOpenSniffer()
+              }}
+              className="text-emerald-500 hover:text-emerald-400 p-1 cursor-pointer"
+              title="打开此节点实时 RPC 抓包监控"
+            >
+              <Radio className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={e => {
+              e.stopPropagation()
+              onOpenConfig()
+            }}
+            className="text-zinc-400 hover:text-indigo-500 p-1 cursor-pointer"
+            title="编辑此节点配置"
+          >
+            <Settings2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
       <div className="flex items-center justify-between gap-2">
         <StateBadge state={node.state} />

@@ -7,7 +7,13 @@ import { fileURLToPath } from "node:url"
 import { createAdaptorServer } from "@hono/node-server"
 import { Hono } from "hono"
 import { WebSocket, WebSocketServer } from "ws"
-import type { ProjectKind, WsClientFrame, WsServerFrame } from "../shared/types.js"
+import type {
+  ProjectKind,
+  TtySimulateEventInput,
+  WorkspaceBackupBundleDto,
+  WsClientFrame,
+  WsServerFrame,
+} from "../shared/types.js"
 import { AuthController } from "./auth.js"
 import { WorkspaceCoordinator } from "./coordinator.js"
 import { resolveConfinedPath } from "./yaml-store.js"
@@ -159,6 +165,18 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     return c.json({ ok: true, ...bundle })
   })
 
+  // Workspace Backup Export & Import
+  app.get("/api/v1/workspace/backup", async c => {
+    const bundle = await coordinator.exportWorkspaceBackup()
+    return c.json({ ok: true, bundle })
+  })
+
+  app.post("/api/v1/workspace/backup/import", async c => {
+    const body = await c.req.json<{ bundle: WorkspaceBackupBundleDto; overwrite?: boolean }>()
+    const res = await coordinator.importWorkspaceBackup(body)
+    return c.json({ ok: true, ...res })
+  })
+
   app.get("/api/v1/projects", async c => {
     const projects = await coordinator.syncAllProjects()
     return c.json({ ok: true, projects })
@@ -183,6 +201,31 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
       await coordinator.startProject(kind, body.instanceName)
     }
     return c.json({ ok: true, project: created })
+  })
+
+  app.get("/api/v1/projects/:kind/:name/metrics", async c => {
+    const kind = parseKindParam(c.req.param("kind"))
+    const metrics = await coordinator.getProjectMetrics(kind, c.req.param("name"))
+    return c.json({ ok: true, metrics })
+  })
+
+  app.get("/api/v1/projects/:kind/:name/subplugins", async c => {
+    const kind = parseKindParam(c.req.param("kind"))
+    const subPlugins = await coordinator.listProjectSubPlugins(kind, c.req.param("name"))
+    return c.json({ ok: true, subPlugins })
+  })
+
+  app.post("/api/v1/projects/:kind/:name/subplugins/toggle", async c => {
+    const kind = parseKindParam(c.req.param("kind"))
+    const body = await c.req.json<{ id?: string; name?: string; enabled: boolean }>()
+    const subPlugins = await coordinator.setProjectSubPluginEnabled(kind, c.req.param("name"), body)
+    return c.json({ ok: true, subPlugins })
+  })
+
+  app.post("/api/v1/projects/:kind/:name/subplugins/reload", async c => {
+    const kind = parseKindParam(c.req.param("kind"))
+    const subPlugins = await coordinator.reloadProjectSubPlugins(kind, c.req.param("name"))
+    return c.json({ ok: true, subPlugins })
   })
 
   app.get("/api/v1/projects/:kind/:name/config", async c => {
@@ -297,10 +340,26 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     return c.json({ ok: true, topology })
   })
 
-  // Plugins
+  // Plugins & Git Market
   app.get("/api/v1/plugins", async c => {
     const plugins = await coordinator.listPlugins()
     return c.json({ ok: true, plugins })
+  })
+
+  app.get("/api/v1/plugins/market", async c => {
+    const catalog = await coordinator.listPluginMarket()
+    return c.json({ ok: true, catalog })
+  })
+
+  app.post("/api/v1/plugins/install-git", async c => {
+    const body = await c.req.json<{ repoUrl: string; name?: string; branch?: string }>()
+    const res = await coordinator.installGitPlugin(body)
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/plugins/:name/update-git", async c => {
+    const res = await coordinator.updateGitPlugin(c.req.param("name"))
+    return c.json({ ok: true, ...res })
   })
 
   app.post("/api/v1/plugins/scaffold", async c => {
@@ -314,7 +373,7 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     return c.json({ ok: true, plugins })
   })
 
-  // Web TTY Chat Sandbox
+  // Full-Event Web TTY Chat Sandbox
   app.get("/api/v1/tty/state", c => c.json({ ok: true, tty: coordinator.getTtyState() }))
   app.post("/api/v1/tty/start", async c =>
     c.json({ ok: true, tty: await coordinator.startTtySandbox() }),
@@ -325,6 +384,10 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
   app.post("/api/v1/tty/send", async c => {
     const body = await c.req.json<Parameters<typeof coordinator.sendTtySandboxMessage>[0]>()
     return c.json({ ok: true, tty: await coordinator.sendTtySandboxMessage(body) })
+  })
+  app.post("/api/v1/tty/event", async c => {
+    const body = await c.req.json<TtySimulateEventInput>()
+    return c.json({ ok: true, tty: await coordinator.simulateTtySandboxEvent(body) })
   })
 
   // Static SPA serving (isolated strictly inside dist/)
@@ -382,6 +445,7 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
   const boundPort = (server.address() as AddressInfo).port
 
   const clientLogSubs = new Map<WebSocket, Set<string>>()
+  const clientPacketSubs = new Map<WebSocket, Set<string>>()
   const sendWs = (ws: WebSocket, frame: WsServerFrame) => {
     if (ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(frame))
@@ -394,6 +458,9 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
       if (frame.type === "log_batch") {
         const subs = clientLogSubs.get(ws)
         if (!subs?.has(frame.projectKey)) continue
+      } else if (frame.type === "packet_batch") {
+        const psubs = clientPacketSubs.get(ws)
+        if (!psubs?.has(frame.projectKey)) continue
       }
       sendWs(ws, frame)
     }
@@ -418,7 +485,9 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
 
   wss.on("connection", async ws => {
     const subs = new Set<string>()
+    const psubs = new Set<string>()
     clientLogSubs.set(ws, subs)
+    clientPacketSubs.set(ws, psubs)
 
     const [projects, notices] = await Promise.all([
       coordinator.listProjects(),
@@ -448,15 +517,26 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
       } else if (msg.op === "unsubscribe_logs" && msg.projectKey && subs.has(msg.projectKey)) {
         subs.delete(msg.projectKey)
         await coordinator.unsubscribeProjectLogs(msg.projectKey)
+      } else if (msg.op === "subscribe_packets" && msg.projectKey && !psubs.has(msg.projectKey)) {
+        psubs.add(msg.projectKey)
+        await coordinator.subscribeProjectPackets(msg.projectKey, msg.includeHeartbeat ?? false)
+      } else if (msg.op === "unsubscribe_packets" && msg.projectKey && psubs.has(msg.projectKey)) {
+        psubs.delete(msg.projectKey)
+        await coordinator.unsubscribeProjectPackets(msg.projectKey)
       }
     })
 
     ws.on("close", () => {
       clientLogSubs.delete(ws)
+      clientPacketSubs.delete(ws)
       for (const projectKey of subs) {
         coordinator.unsubscribeProjectLogs(projectKey).catch(() => {})
       }
+      for (const projectKey of psubs) {
+        coordinator.unsubscribeProjectPackets(projectKey).catch(() => {})
+      }
       subs.clear()
+      psubs.clear()
     })
   })
 
