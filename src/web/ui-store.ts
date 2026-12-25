@@ -20,6 +20,7 @@ interface UiState {
   theme: "dark" | "light"
   activeTab: NavTab
   selectedProject: SelectedProjectRef | null
+  snifferProjectKey: string | null
   wsConnected: boolean
   bootId: string
   projects: ProjectSummaryDto[]
@@ -40,6 +41,7 @@ interface UiState {
   toggleTheme: () => void
   setActiveTab: (tab: NavTab) => void
   selectProject: (ref: SelectedProjectRef | null, switchTab?: NavTab) => void
+  setSnifferProjectKey: (projectKey: string | null) => void
   setWsStatus: (connected: boolean, bootId?: string) => void
   setProjects: (projects: ProjectSummaryDto[]) => void
   setNotices: (notices: NoticeDto[]) => void
@@ -75,6 +77,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   theme: initialTheme,
   activeTab: "overview",
   selectedProject: null,
+  snifferProjectKey: null,
   wsConnected: false,
   bootId: "",
   projects: [],
@@ -114,6 +117,8 @@ export const useUiStore = create<UiState>((set, get) => ({
       mobileSidebarOpen: false,
     })),
 
+  setSnifferProjectKey: snifferProjectKey => set({ snifferProjectKey }),
+
   setWsStatus: (wsConnected, bootId) =>
     set(state => ({
       wsConnected,
@@ -140,7 +145,6 @@ export const useUiStore = create<UiState>((set, get) => ({
 
   setNotices: notices =>
     set(state => {
-      // Auto-surface urgent/QR/captcha interactive notices unless already dismissed at current revision
       let urgentId = state.activeUrgentNoticeId
       if (urgentId && !notices.some(n => `${n.projectKey}:${n.id}` === urgentId)) {
         urgentId = null

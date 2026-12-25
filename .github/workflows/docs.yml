@@ -1,45 +1,53 @@
-name: Publish Docs Branch
+name: Deploy TypeDoc to Pages
 
 on:
   push:
-    branches:
-      - main
-    paths:
-      - 'README.md'
-      - 'docs/**'
+    branches: ["main"]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
 
 jobs:
-  docs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Push documentation to docs branch
-        run: |
-          mkdir "$RUNNER_TEMP/docs"
-          cp -a README.md "$RUNNER_TEMP/docs/"
-          if [ -d docs ]; then
-            cp -a docs "$RUNNER_TEMP/docs/"
-          fi
-          git config user.name 'GitHub Actions Bot'
-          git config user.email 'actions@users.noreply.github.com'
-          git log -1 --format=%B "$GITHUB_SHA" > "$RUNNER_TEMP/docs-commit-message"
-          if git show-ref --verify --quiet refs/remotes/origin/docs; then
-            git switch -c docs --track origin/docs
-            git rm -r --ignore-unmatch .
-          else
-            git switch --orphan docs
-          fi
-          cp -a "$RUNNER_TEMP/docs/." .
-          git add -A
-          if ! git diff --cached --quiet; then
-            git commit -F "$RUNNER_TEMP/docs-commit-message"
-            git push origin HEAD:docs
-          fi
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: latest
+          run_install: true
+
+      - name: Build TypeDoc
+        run: pnpx typedoc --tsconfig tsconfig.server.json --entryPointStrategy Expand --skipErrorChecking src/server src/shared --out temp
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: temp
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

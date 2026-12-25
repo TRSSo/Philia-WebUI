@@ -1,11 +1,13 @@
 import type { QueryClient } from "@tanstack/react-query"
 import type { WsClientFrame, WsServerFrame } from "../shared/types.js"
 import { projectLogStore } from "./log-buffer.js"
+import { projectPacketStore } from "./packet-buffer.js"
 import { useUiStore } from "./ui-store.js"
 
 class RealtimeWsClient {
   private ws: WebSocket | null = null
   private activeLogSubs = new Map<string, number>()
+  private activePacketSubs = new Map<string, { count: number; includeHeartbeat: boolean }>()
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private pingTimer: ReturnType<typeof setInterval> | null = null
   private stopped = true
@@ -50,6 +52,26 @@ class RealtimeWsClient {
     }
   }
 
+  subscribePackets(projectKey: string, includeHeartbeat = false): () => void {
+    const prev = this.activePacketSubs.get(projectKey)
+    if (!prev) {
+      this.activePacketSubs.set(projectKey, { count: 1, includeHeartbeat })
+      this.send({ op: "subscribe_packets", projectKey, includeHeartbeat })
+    } else {
+      prev.count += 1
+      prev.includeHeartbeat = prev.includeHeartbeat || includeHeartbeat
+    }
+    return () => {
+      const cur = this.activePacketSubs.get(projectKey)
+      if (!cur || cur.count <= 1) {
+        this.activePacketSubs.delete(projectKey)
+        this.send({ op: "unsubscribe_packets", projectKey })
+      } else {
+        cur.count -= 1
+      }
+    }
+  }
+
   private send(frame: WsClientFrame) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(frame))
@@ -68,6 +90,13 @@ class RealtimeWsClient {
       useUiStore.getState().setWsStatus(true)
       for (const projectKey of this.activeLogSubs.keys()) {
         this.send({ op: "subscribe_logs", projectKey, level: 0 })
+      }
+      for (const [projectKey, info] of this.activePacketSubs.entries()) {
+        this.send({
+          op: "subscribe_packets",
+          projectKey,
+          includeHeartbeat: info.includeHeartbeat,
+        })
       }
       if (this.pingTimer) clearInterval(this.pingTimer)
       this.pingTimer = setInterval(() => {
@@ -101,6 +130,8 @@ class RealtimeWsClient {
         store.setTty(frame.tty)
       } else if (frame.type === "log_batch") {
         projectLogStore.appendBatch(frame.projectKey, frame.events)
+      } else if (frame.type === "packet_batch") {
+        projectPacketStore.appendBatch(frame.projectKey, frame.packets)
       }
     }
 

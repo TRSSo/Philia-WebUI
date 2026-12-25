@@ -3,6 +3,7 @@ import {
   Activity,
   Bell,
   Command,
+  Download,
   FileSliders,
   KeyRound,
   LayoutDashboard,
@@ -14,25 +15,28 @@ import {
   Play,
   Plus,
   Puzzle,
+  Radio,
   RotateCw,
   Square,
   Sun,
   Terminal,
   Trash2,
+  Upload,
 } from "lucide-react"
-import { useEffect, useState } from "react"
-import type { ProjectKind, ProjectSummaryDto } from "../shared/types.js"
+import { useEffect, useRef, useState } from "react"
+import type { ProjectKind, ProjectSummaryDto, WorkspaceBackupBundleDto } from "../shared/types.js"
 import { api, setOnUnauthorized } from "./api.js"
 import { CommandPalette } from "./CommandPalette.js"
 import { ConfigWorkspace } from "./ConfigWorkspace.js"
 import { CreateProjectModal } from "./CreateProjectModal.js"
 import { LogConsole } from "./LogConsole.js"
 import { NoticeCenterOverlay } from "./NoticeCenter.js"
+import { PacketSnifferDrawer } from "./PacketSnifferDrawer.js"
 import { PluginManagerView } from "./PluginManagerView.js"
 import { TopologyView } from "./TopologyView.js"
 import { TtySandbox } from "./TtySandbox.js"
 import { Badge, Button, Card, Input, RuntimeBadge, StateBadge, ToastViewport } from "./ui.js"
-import { type NavTab, useUiStore } from "./ui-store.js"
+import { type NavTab, toProjectKey, useUiStore } from "./ui-store.js"
 import { realtimeWs } from "./ws.js"
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard }> = [
@@ -43,6 +47,11 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard
   { id: "tty", label: "WebTTY 沙盒", icon: MessageSquareCode },
   { id: "plugins", label: "插件管理", icon: Puzzle },
 ]
+
+function formatRssMb(bytes?: number): string | null {
+  if (typeof bytes !== "number" || bytes <= 0) return null
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
 
 export function App() {
   const queryClient = useQueryClient()
@@ -112,7 +121,6 @@ export function App() {
 
   return (
     <div className="min-h-screen flex bg-zinc-100/70 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100">
-      {/* Mobile Sidebar Backdrop */}
       {mobileSidebarOpen && (
         <div
           onClick={() => setMobileSidebarOpen(false)}
@@ -120,7 +128,6 @@ export function App() {
         />
       )}
 
-      {/* Left Sidebar Navigation */}
       <aside
         className={`fixed lg:static inset-y-0 left-0 z-40 w-64 shrink-0 border-r border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-zinc-950 flex flex-col justify-between transition-transform lg:translate-x-0 ${
           mobileSidebarOpen ? "translate-x-0" : "-translate-x-full"
@@ -135,7 +142,7 @@ export function App() {
               <div>
                 <div className="text-sm font-bold tracking-tight">Philia WebUI</div>
                 <div className="text-[11px] text-zinc-500">
-                  {metaQuery.data?.backend === "philia-ts" ? "宿主联动模式" : "独立工作区模式"}
+                  {metaQuery.data?.backend === "philia-ts" ? "宿主联动模式" : "跨语言独立模式"}
                 </div>
               </div>
             </div>
@@ -194,9 +201,7 @@ export function App() {
         </div>
       </aside>
 
-      {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Top Header */}
         <header className="sticky top-0 z-20 h-14 border-b border-zinc-200 dark:border-zinc-800/90 bg-white/85 dark:bg-zinc-950/85 backdrop-blur-md px-4 lg:px-6 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <button
@@ -264,6 +269,7 @@ export function App() {
 
       <CreateProjectModal />
       <NoticeCenterOverlay />
+      <PacketSnifferDrawer />
       <CommandPalette />
       <ToastViewport />
     </div>
@@ -275,9 +281,11 @@ function OverviewDashboard() {
   const projects = useUiStore(s => s.projects)
   const notices = useUiStore(s => s.notices)
   const selectProject = useUiStore(s => s.selectProject)
+  const setSnifferProjectKey = useUiStore(s => s.setSnifferProjectKey)
   const openCreateModal = useUiStore(s => s.openCreateModal)
   const setNoticeDrawerOpen = useUiStore(s => s.setNoticeDrawerOpen)
   const pushToast = useUiStore(s => s.pushToast)
+  const backupInputRef = useRef<HTMLInputElement | null>(null)
 
   const actionMutation = useMutation({
     mutationFn: async (opts: {
@@ -308,20 +316,89 @@ function OverviewDashboard() {
     },
   })
 
+  const handleExportBackup = async () => {
+    try {
+      const bundle = await api.exportWorkspaceBackup()
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], {
+        type: "application/json;charset=utf-8",
+      })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement("a")
+      a.href = url
+      a.download = `philia-workspace-backup-${new Date().toISOString().slice(0, 10)}.json`
+      a.click()
+      URL.revokeObjectURL(url)
+      pushToast({
+        tone: "success",
+        title: "已导出脱敏配置备份包",
+        detail: `共包含 ${bundle.projects.length} 个实例配置`,
+      })
+    } catch (err) {
+      pushToast({ tone: "error", title: "导出配置备份失败", detail: (err as Error).message })
+    }
+  }
+
+  const handleImportBackupFile = async (file: File) => {
+    try {
+      const raw = await file.text()
+      const bundle = JSON.parse(raw) as WorkspaceBackupBundleDto
+      const res = await api.importWorkspaceBackup(bundle, true)
+      const fresh = await api.getProjects()
+      useUiStore.getState().setProjects(fresh)
+      queryClient.invalidateQueries({ queryKey: ["topology"] })
+      pushToast({
+        tone: "success",
+        title: "已导入并还原工作区配置",
+        detail: `成功导入 ${res.imported.length} 个实例（既有敏感密钥已自动保留）`,
+      })
+    } catch (err) {
+      pushToast({ tone: "error", title: "导入备份包失败", detail: (err as Error).message })
+    }
+  }
+
   const implList = projects.filter(p => p.kind === "impl")
   const appList = projects.filter(p => p.kind === "app")
-  const runningCount = projects.filter(
+  const runningProjects = projects.filter(
     p => p.state === "RUNNING_CLEAN" || p.state === "RUNNING_DIRTY",
-  ).length
+  )
+  const totalRss = runningProjects.reduce((acc, p) => acc + (p.metrics?.rssBytes ?? 0), 0)
+  const totalMps = runningProjects.reduce((acc, p) => acc + (p.metrics?.mps ?? 0), 0)
 
   return (
     <div className="space-y-6">
-      {/* Summary KPI Cards */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="text-xs text-zinc-500">
+          集群总内存 RSS: <strong>{formatRssMb(totalRss) ?? "0.0 MB"}</strong> · 实时 RPC 吞吐:{" "}
+          <strong>{totalMps.toFixed(1)} 帧/秒</strong>
+        </div>
+        <div className="flex items-center gap-2">
+          <input
+            ref={backupInputRef}
+            type="file"
+            accept="application/json,.json"
+            className="hidden"
+            onChange={e => {
+              const f = e.target.files?.[0]
+              if (f) handleImportBackupFile(f)
+              e.target.value = ""
+            }}
+          />
+          <Button size="xs" variant="outline" onClick={handleExportBackup}>
+            <Download className="w-3.5 h-3.5" />
+            导出脱敏备份
+          </Button>
+          <Button size="xs" variant="outline" onClick={() => backupInputRef.current?.click()}>
+            <Upload className="w-3.5 h-3.5" />
+            导入配置备份
+          </Button>
+        </div>
+      </div>
+
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
         <Card className="p-4">
           <div className="text-xs text-zinc-500">运行中进程 / 总实例</div>
           <div className="text-2xl font-bold mt-1 flex items-baseline gap-1.5">
-            <span className="text-emerald-500">{runningCount}</span>
+            <span className="text-emerald-500">{runningProjects.length}</span>
             <span className="text-sm font-normal text-zinc-400">/ {projects.length}</span>
           </div>
         </Card>
@@ -351,7 +428,6 @@ function OverviewDashboard() {
         </Card>
       </div>
 
-      {/* Impl Section */}
       <ProjectSectionGrid
         title="Impl 实现端实例（平台协议对接）"
         kind="impl"
@@ -359,10 +435,10 @@ function OverviewDashboard() {
         busy={actionMutation.isPending}
         onCreate={() => openCreateModal("impl")}
         onSelectTab={(name, tab) => selectProject({ kind: "impl", instanceName: name }, tab)}
+        onOpenSniffer={name => setSnifferProjectKey(toProjectKey("impl", name))}
         onAction={(op, name) => actionMutation.mutate({ op, kind: "impl", name })}
       />
 
-      {/* App Section */}
       <ProjectSectionGrid
         title="App 应用端实例（功能插件与多协议桥接）"
         kind="app"
@@ -370,6 +446,7 @@ function OverviewDashboard() {
         busy={actionMutation.isPending}
         onCreate={() => openCreateModal("app")}
         onSelectTab={(name, tab) => selectProject({ kind: "app", instanceName: name }, tab)}
+        onOpenSniffer={name => setSnifferProjectKey(toProjectKey("app", name))}
         onAction={(op, name) => actionMutation.mutate({ op, kind: "app", name })}
       />
     </div>
@@ -382,6 +459,7 @@ function ProjectSectionGrid({
   busy,
   onCreate,
   onSelectTab,
+  onOpenSniffer,
   onAction,
 }: {
   title: string
@@ -390,6 +468,7 @@ function ProjectSectionGrid({
   busy: boolean
   onCreate: () => void
   onSelectTab: (name: string, tab: NavTab) => void
+  onOpenSniffer: (name: string) => void
   onAction: (op: "start" | "stop" | "restart" | "delete", name: string) => void
 }) {
   return (
@@ -410,6 +489,7 @@ function ProjectSectionGrid({
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {items.map(p => {
             const isRunning = p.state === "RUNNING_CLEAN" || p.state === "RUNNING_DIRTY"
+            const rss = formatRssMb(p.metrics?.rssBytes)
             return (
               <Card key={p.instanceName} className="p-4 flex flex-col justify-between gap-4">
                 <div className="space-y-2.5">
@@ -430,6 +510,19 @@ function ProjectSectionGrid({
                     )}
                     {p.noticeCount > 0 && <Badge tone="amber">{p.noticeCount} 条待办通知</Badge>}
                   </div>
+
+                  {isRunning && p.metrics && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px] font-mono">
+                      {rss && <Badge tone="sky">RSS {rss}</Badge>}
+                      {p.metrics.cpuPercent !== undefined && (
+                        <Badge tone="neutral">CPU {p.metrics.cpuPercent}%</Badge>
+                      )}
+                      <Badge tone="emerald">{p.metrics.mps ?? 0} fps</Badge>
+                      <Badge tone="neutral">
+                        事件 {p.metrics.inboundEvents} / API {p.metrics.apiCalls}
+                      </Badge>
+                    </div>
+                  )}
 
                   {p.rpcTarget && (
                     <div className="text-[11px] font-mono text-zinc-400 truncate">
@@ -481,6 +574,17 @@ function ProjectSectionGrid({
                   </div>
 
                   <div className="flex items-center gap-1">
+                    {isRunning && (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        title="实时 RPC 抓包监控"
+                        onClick={() => onOpenSniffer(p.instanceName)}
+                      >
+                        <Radio className="w-3 h-3 text-emerald-500" />
+                        抓包
+                      </Button>
+                    )}
                     <Button
                       size="xs"
                       variant="outline"
@@ -549,7 +653,8 @@ function LoginScreen({ onSuccess }: { onSuccess: () => void }) {
         <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 p-3 text-xs text-zinc-600 dark:text-zinc-300 space-y-1">
           <div>如何获取访问密钥 (Access Token)：</div>
           <div>
-            1. 直接点击终端运行 <code className="font-mono">node . webui</code> 输出的免密登录链接；
+            1. 直接点击终端运行 <code className="font-mono">node . webui</code> 或{" "}
+            <code className="font-mono">philia-rs webui</code> 输出的免密登录链接；
           </div>
           <div>
             2. 或查看工作区 <code className="font-mono">Project/WebUI/config.yml</code> 中的{" "}

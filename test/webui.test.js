@@ -516,3 +516,378 @@ test("Host Philia launchWebUi() plugin discovery, Standalone Socket v1 RPC & Not
   ).notices
   assert.equal(notices3.length, 0)
 })
+
+test("Observability, Live WS Packet Sniffer, Full-Event WebTTY Sandbox, Sub-Plugin Toggle/Hot-Reload, Git Market & Secret-Preserving Backup", {
+  skip: !fss.existsSync(Path.join(HOST_PHILIA_CANDIDATE, "lib", "project", "manager", "index.js")),
+}, async t => {
+  const child_process = await import("node:child_process")
+  const { promisify } = await import("node:util")
+  const execFileAsync = promisify(child_process.execFile)
+
+  const wsDir = await createTempWorkspace({ linkHostPhilia: true })
+  const handle = await startWebUiServer({
+    workspaceRoot: wsDir,
+    host: "127.0.0.1",
+    port: 0,
+    token: "v2-full-suite-token",
+  })
+
+  const { Manager: ProjectManager } = await import(
+    Path.join(HOST_PHILIA_CANDIDATE, "lib", "project", "manager", "index.js")
+  )
+  const { default: PluginManager } = await import(
+    Path.join(HOST_PHILIA_CANDIDATE, "lib", "plugin", "manager.js")
+  )
+
+  let appMgr
+  let localOriginDir = ""
+  t.after(async () => {
+    await appMgr?.stop().catch(() => {})
+    await handle.close()
+    await fs.rm(wsDir, { recursive: true, force: true })
+    if (localOriginDir) await fs.rm(localOriginDir, { recursive: true, force: true })
+  })
+
+  const authHeaders = {
+    authorization: "Bearer v2-full-suite-token",
+    "content-type": "application/json",
+  }
+
+  // 1. Start Full-Event WebTTY Sandbox, upload base64 image + file, simulate recall, poke & friend request
+  const ttyStart = await (
+    await fetch(`${handle.url}/api/v1/tty/start`, { method: "POST", headers: authHeaders })
+  ).json()
+  assert.equal(ttyStart.tty.running, true)
+
+  const png1x1 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+  const sendMediaRes = await (
+    await fetch(`${handle.url}/api/v1/tty/send`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        scene: "group",
+        senderId: "30088",
+        senderName: "多媒体测试员",
+        groupId: "90088",
+        groupName: "全事件群",
+        segments: [
+          { type: "text", text: "上传附件" },
+          { type: "image", name: "pixel.png", mimeType: "image/png", base64Data: png1x1 },
+          {
+            type: "file",
+            name: "hello.txt",
+            mimeType: "text/plain",
+            base64Data: Buffer.from("hello philia", "utf8").toString("base64"),
+          },
+        ],
+      }),
+    })
+  ).json()
+  assert.equal(sendMediaRes.tty.messages.length, 1)
+  assert.match(sendMediaRes.tty.messages[0].summary, /\[图片: pixel\.png\]/)
+  assert.match(sendMediaRes.tty.messages[0].summary, /\[文件: hello\.txt\]/)
+  const firstMsgId = sendMediaRes.tty.messages[0].id
+
+  // Simulate group_recall -> marks message recalled + adds system timeline pill
+  const recallRes = await (
+    await fetch(`${handle.url}/api/v1/tty/event`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        eventKind: "group_recall",
+        messageId: firstMsgId,
+        senderId: "30088",
+        senderName: "多媒体测试员",
+      }),
+    })
+  ).json()
+  assert.equal(recallRes.tty.messages[0].recalled, true)
+  assert.equal(recallRes.tty.messages.at(-1).direction, "system")
+  assert.equal(recallRes.tty.messages.at(-1).systemKind, "recall")
+
+  // Simulate poke & friend_request -> creates pending request, then bot handle.setRequest approves it
+  await fetch(`${handle.url}/api/v1/tty/event`, {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({ eventKind: "poke", senderName: "多媒体测试员" }),
+  })
+  const reqSim = await (
+    await fetch(`${handle.url}/api/v1/tty/event`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        eventKind: "friend_request",
+        senderId: "30099",
+        senderName: "新好友",
+        comment: "请通过好友申请",
+      }),
+    })
+  ).json()
+  assert.equal(reqSim.tty.pendingRequests.length, 1)
+  assert.equal(reqSim.tty.pendingRequests[0].status, "pending")
+
+  // Trigger bot-side sendPoke and setRequest interception on embedded ttyImpl
+  await handle.coordinator.ttyImpl.handle.sendPoke({ scene: "user", id: "30099" })
+  await handle.coordinator.ttyImpl.handle.setRequest({
+    id: reqSim.tty.pendingRequests[0].id,
+    result: true,
+  })
+  const ttyAfterBotActions = await (
+    await fetch(`${handle.url}/api/v1/tty/state`, { headers: authHeaders })
+  ).json()
+  assert.equal(ttyAfterBotActions.tty.pendingRequests[0].status, "approved")
+  assert.ok(
+    ttyAfterBotActions.tty.messages.some(
+      m => m.direction === "system" && m.systemKind === "request_handled",
+    ),
+  )
+
+  // 2. Host a live App ProjectManager with PluginManager + Metrics + Packet Observer & test Sub-Plugins + WS Packet Sniffer
+  const appProjDir = Path.join(wsDir, "Project", "App", "subplugin-bot")
+  const subModuleDir = Path.join(appProjDir, "plugins")
+  await fs.mkdir(subModuleDir, { recursive: true })
+  const hotFile = Path.join(subModuleDir, "hot-echo.js")
+  await fs.writeFile(
+    hotFile,
+    `export const demo = { plugin: { name: "hot-echo", desc: "v1", priority: 50, command: [{ cmd: "/v1", fnc() {} }] } };\n`,
+    "utf8",
+  )
+  await fs.writeFile(
+    Path.join(appProjDir, "config.yml"),
+    YAML.stringify({
+      id: "01TESTSUBPLUGIN00000000000",
+      name: "OneBotv11",
+      server: { type: "ws-reverse", path: 29536 },
+      philia: { name: "Philia", type: "Socket", role: "Server" },
+    }),
+    "utf8",
+  )
+
+  const packetObservers = new Set()
+  const mockProject = {
+    config: { name: "OneBotv11" },
+    ctx_map: new Map(),
+    event_handle: { hooks: new Map() },
+    philia: {
+      metrics: { rxFrames: 12, txFrames: 15, inboundEvents: 4, apiCalls: 7 },
+      packetObservers,
+    },
+    start: async () => {},
+    stop: async () => {},
+  }
+  const pm = new PluginManager(mockProject, subModuleDir)
+  mockProject.plugin = pm
+  await pm.load()
+
+  const prevCwd = process.cwd()
+  process.chdir(appProjDir)
+  try {
+    appMgr = new ProjectManager(mockProject)
+    await appMgr.start()
+  } finally {
+    process.chdir(prevCwd)
+  }
+
+  const projectsList = (
+    await (await fetch(`${handle.url}/api/v1/projects`, { headers: authHeaders })).json()
+  ).projects
+  const runningBot = projectsList.find(p => p.instanceName === "subplugin-bot")
+  assert.ok(runningBot.metrics)
+  assert.equal(runningBot.metrics.rxFrames, 12)
+  assert.equal(runningBot.metrics.apiCalls, 7)
+
+  // Sub-plugin list -> toggle off -> edit file -> hot-reload!
+  const spList1 = (
+    await (
+      await fetch(`${handle.url}/api/v1/projects/app/subplugin-bot/subplugins`, {
+        headers: authHeaders,
+      })
+    ).json()
+  ).subPlugins
+  assert.equal(spList1.length, 1)
+  assert.equal(spList1[0].name, "hot-echo")
+  assert.equal(spList1[0].enabled, true)
+
+  const spToggled = (
+    await (
+      await fetch(`${handle.url}/api/v1/projects/app/subplugin-bot/subplugins/toggle`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ name: "hot-echo", enabled: false }),
+      })
+    ).json()
+  ).subPlugins
+  assert.equal(spToggled[0].enabled, false)
+
+  await fs.writeFile(
+    hotFile,
+    `export const demo = { plugin: { name: "hot-echo", desc: "v2-reloaded", priority: 50, command: [{ cmd: "/v2", fnc() {} }] } };\n`,
+    "utf8",
+  )
+  const spReloaded = (
+    await (
+      await fetch(`${handle.url}/api/v1/projects/app/subplugin-bot/subplugins/reload`, {
+        method: "POST",
+        headers: authHeaders,
+      })
+    ).json()
+  ).subPlugins
+  assert.equal(spReloaded[0].desc, "v2-reloaded")
+
+  // Subscribe to WS live packet sniffer & verify secret redaction in packet_batch stream
+  const capturedBatch = await new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${handle.port}/api/v1/ws`, {
+      headers: {
+        authorization: "Bearer v2-full-suite-token",
+        origin: handle.url,
+      },
+    })
+    ws.once("error", reject)
+    ws.on("message", raw => {
+      const frame = JSON.parse(String(raw))
+      if (frame.type === "hello") {
+        ws.send(JSON.stringify({ op: "subscribe_packets", projectKey: "App/subplugin-bot" }))
+        setTimeout(() => {
+          for (const obs of packetObservers) {
+            obs({
+              client: {
+                meta: {
+                  remote: { id: "peer-1", name: "Philia" },
+                  local: { id: "local-1", name: "App" },
+                },
+              },
+              direction: "tx",
+              frame: {
+                id: "01PKTTEST1",
+                code: 0,
+                name: "sendMsg",
+                data: { text: "hi", access_token: "super-secret-inline" },
+              },
+              sizeBytes: 96,
+            })
+          }
+        }, 120)
+      } else if (frame.type === "packet_batch" && frame.projectKey === "App/subplugin-bot") {
+        ws.close()
+        resolve(frame)
+      }
+    })
+  })
+  assert.equal(capturedBatch.packets.length, 1)
+  assert.equal(capturedBatch.packets[0].method, "sendMsg")
+  assert.ok(!capturedBatch.packets[0].previewJson.includes("super-secret-inline"))
+
+  // 3. Git Plugin Market catalog + real local Git repository install (auto-selecting `lib` branch) & update
+  const marketRes = await (
+    await fetch(`${handle.url}/api/v1/plugins/market`, { headers: authHeaders })
+  ).json()
+  assert.ok(marketRes.catalog.some(c => c.name === "Philia-Impl-ICQQ"))
+  assert.ok(marketRes.catalog.some(c => c.name === "philia-rs-app-template"))
+
+  localOriginDir = await fs.mkdtemp(Path.join(os.tmpdir(), "philia-git-origin-"))
+  await execFileAsync("git", ["init", "-b", "lib", localOriginDir])
+  await execFileAsync("git", ["-C", localOriginDir, "config", "user.name", "JD1433223"])
+  await execFileAsync("git", ["-C", localOriginDir, "config", "user.email", "ngj291457@163.com"])
+  await fs.mkdir(Path.join(localOriginDir, "lib"), { recursive: true })
+  await fs.writeFile(
+    Path.join(localOriginDir, "philia.yml"),
+    YAML.stringify({
+      name: "Demo-Git-Plugin",
+      runtime: "typescript",
+      type: "app",
+      desc: "Git market v1",
+      schema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: {
+          api_key: { type: "string", "x-philia": { secret: true } },
+        },
+      },
+    }),
+    "utf8",
+  )
+  await fs.writeFile(Path.join(localOriginDir, "lib", "index.js"), "export default {}\n", "utf8")
+  await execFileAsync("git", ["-C", localOriginDir, "add", "-A"])
+  await execFileAsync("git", ["-C", localOriginDir, "commit", "-m", "feat: v1 lib release"])
+
+  const installRes = await (
+    await fetch(`${handle.url}/api/v1/plugins/install-git`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        repoUrl: `file://${localOriginDir}`,
+        name: "Demo-Git-Plugin",
+      }),
+    })
+  ).json()
+  assert.equal(installRes.ok, true)
+  assert.equal(installRes.branch, "lib")
+  assert.ok(installRes.plugins.some(p => p.name === "Demo-Git-Plugin" && p.gitBranch === "lib"))
+
+  await fs.writeFile(
+    Path.join(localOriginDir, "philia.yml"),
+    YAML.stringify({
+      name: "Demo-Git-Plugin",
+      runtime: "typescript",
+      type: "app",
+      desc: "Git market v2",
+    }),
+    "utf8",
+  )
+  await execFileAsync("git", ["-C", localOriginDir, "add", "-A"])
+  await execFileAsync("git", ["-C", localOriginDir, "commit", "-m", "feat: v2 lib update"])
+
+  const updateRes = await (
+    await fetch(`${handle.url}/api/v1/plugins/Demo-Git-Plugin/update-git`, {
+      method: "POST",
+      headers: authHeaders,
+    })
+  ).json()
+  assert.equal(updateRes.ok, true)
+  const updatedPlugin = updateRes.plugins.find(p => p.name === "Demo-Git-Plugin")
+  assert.equal(updatedPlugin.description, "Git market v2")
+
+  // 4. Redacted Workspace Backup Export & Secret-Preserving Import
+  await fetch(`${handle.url}/api/v1/projects`, {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({
+      kind: "impl",
+      typeName: "Milky",
+      instanceName: "backup-milky",
+      config: {
+        server: "http://127.0.0.1:3000",
+        access_token: "vault-secret-999",
+        philia: { name: "Philia", type: "Socket", role: "Server" },
+      },
+    }),
+  })
+
+  const backupExport = await (
+    await fetch(`${handle.url}/api/v1/workspace/backup`, { headers: authHeaders })
+  ).json()
+  assert.equal(backupExport.bundle.version, 1)
+  assert.equal(backupExport.bundle.redacted, true)
+  const milkyEntry = backupExport.bundle.projects.find(p => p.instanceName === "backup-milky")
+  assert.equal(milkyEntry.config.access_token, SECRET_MASK)
+  assert.ok(!milkyEntry.rawYaml.includes("vault-secret-999"))
+
+  // Modify server URL inside backup bundle and import back -> updates server URL while keeping vault-secret-999 intact!
+  milkyEntry.config.server = "http://127.0.0.1:3099"
+  const importRes = await (
+    await fetch(`${handle.url}/api/v1/workspace/backup/import`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ bundle: backupExport.bundle, overwrite: true }),
+    })
+  ).json()
+  assert.equal(importRes.ok, true)
+  assert.ok(importRes.imported.includes("Impl/backup-milky"))
+
+  const diskAfterImport = YAML.parse(
+    await fs.readFile(Path.join(wsDir, "Project", "Impl", "backup-milky", "config.yml"), "utf8"),
+  )
+  assert.equal(diskAfterImport.server, "http://127.0.0.1:3099")
+  assert.equal(diskAfterImport.access_token, "vault-secret-999")
+})

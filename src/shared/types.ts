@@ -5,6 +5,50 @@ export type ProjectKind = "impl" | "app"
 export type ProjectRuntimeState =
   "STOPPED" | "STARTING" | "RUNNING_CLEAN" | "RUNNING_DIRTY" | "STOPPING" | "RESTARTING" | "ERROR"
 
+export interface ProjectMetricsDto {
+  pid: number
+  startedAt: number
+  uptimeMs: number
+  rssBytes?: number
+  heapUsedBytes?: number
+  cpuUserMicros?: number
+  cpuSystemMicros?: number
+  cpuPercent?: number
+  mps?: number
+  rxFrames: number
+  txFrames: number
+  inboundEvents: number
+  apiCalls: number
+}
+
+export interface RpcPacketEventDto {
+  projectKey: string
+  id: string
+  ts: number
+  peerId: string
+  peerName?: string
+  direction: "rx" | "tx"
+  kind: "request" | "response" | "error"
+  method: string
+  durationMs?: number
+  sizeBytes: number
+  previewJson: string
+}
+
+export interface SubPluginInfoDto {
+  id: string
+  name: string
+  desc: string
+  priority: number
+  file?: string
+  enabled: boolean
+  commands: string[]
+  eventCount: number
+  middlewareCount: number
+  scheduleCount: number
+  hotReloadable: boolean
+}
+
 export interface ProjectSummaryDto {
   id: string
   kind: ProjectKind
@@ -18,6 +62,7 @@ export interface ProjectSummaryDto {
   rpcTarget?: string
   dirtyConfig: boolean
   lastError?: string
+  metrics?: ProjectMetricsDto
 }
 
 export interface ProjectTemplateDto {
@@ -176,19 +221,54 @@ export interface PluginSummaryDto {
   hasCargo: boolean
   description?: string
   manifest: Record<string, any>
+  gitRemoteUrl?: string
+  gitBranch?: string
+  gitCommit?: string
+}
+
+export interface PluginMarketCatalogItemDto {
+  id: string
+  name: string
+  repoUrl: string
+  runtime: "typescript" | "rust"
+  kinds: ProjectKind[]
+  description: string
+  installed: boolean
+  official: boolean
+}
+
+export interface WorkspaceBackupEntryDto {
+  kind: ProjectKind
+  instanceName: string
+  typeName: string
+  config: Record<string, any>
+  rawYaml: string
+}
+
+export interface WorkspaceBackupBundleDto {
+  version: 1
+  exportedAt: number
+  redacted: boolean
+  projects: WorkspaceBackupEntryDto[]
 }
 
 export interface TtySegmentInput {
-  type: "text" | "mention" | "reply" | "image"
+  type: "text" | "mention" | "reply" | "image" | "file"
   text?: string
   targetId?: string
   targetName?: string
   url?: string
+  name?: string
+  mimeType?: string
+  base64Data?: string
 }
+
+export type TtySystemEventKind =
+  "recall" | "poke" | "member_increase" | "request" | "request_handled" | "callback"
 
 export interface TtyMessageBubbleDto {
   id: string
-  direction: "inbound" | "outbound"
+  direction: "inbound" | "outbound" | "system"
   scene: "user" | "group"
   senderId: string
   senderName: string
@@ -198,6 +278,41 @@ export interface TtyMessageBubbleDto {
   summary: string
   segments: Array<Record<string, any>>
   timestamp: number
+  recalled?: boolean
+  systemKind?: TtySystemEventKind
+}
+
+export interface TtyPendingRequestDto {
+  id: string
+  requestType: "friend" | "group_add" | "group_invite"
+  senderId: string
+  senderName: string
+  groupId?: string
+  groupName?: string
+  comment?: string
+  status: "pending" | "approved" | "rejected"
+  timestamp: number
+}
+
+export interface TtySimulateEventInput {
+  eventKind:
+    | "group_recall"
+    | "friend_recall"
+    | "poke"
+    | "group_member_increase"
+    | "friend_request"
+    | "group_add_request"
+    | "group_invite_request"
+    | "button_callback"
+  scene?: "user" | "group"
+  senderId?: string
+  senderName?: string
+  groupId?: string
+  groupName?: string
+  targetId?: string
+  messageId?: string
+  comment?: string
+  callbackData?: string
 }
 
 export interface TtyStateDto {
@@ -207,11 +322,14 @@ export interface TtyStateDto {
   connectedClients: number
   botSelf: { id: string; name: string }
   messages: TtyMessageBubbleDto[]
+  pendingRequests?: TtyPendingRequestDto[]
 }
 
 export type WsClientFrame =
   | { op: "subscribe_logs"; projectKey: string; level?: number }
   | { op: "unsubscribe_logs"; projectKey: string }
+  | { op: "subscribe_packets"; projectKey: string; includeHeartbeat?: boolean }
+  | { op: "unsubscribe_packets"; projectKey: string }
   | { op: "ping" }
 
 export type WsServerFrame =
@@ -225,6 +343,7 @@ export type WsServerFrame =
     }
   | { type: "projects_updated"; projects: ProjectSummaryDto[] }
   | { type: "log_batch"; projectKey: string; events: LoggerEventDto[] }
+  | { type: "packet_batch"; projectKey: string; packets: RpcPacketEventDto[] }
   | { type: "notices_updated"; notices: NoticeDto[] }
   | { type: "tty_updated"; tty: TtyStateDto }
   | { type: "pong"; ts: number }
