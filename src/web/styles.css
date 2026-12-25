@@ -11,6 +11,7 @@
     color-scheme: dark;
   }
   body {
+    min-height: 100dvh;
     font-family:
       "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", system-ui,
       -apple-system, sans-serif;
