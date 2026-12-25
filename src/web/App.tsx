@@ -1,0 +1,592 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import {
+  Activity,
+  Bell,
+  Command,
+  FileSliders,
+  KeyRound,
+  LayoutDashboard,
+  LogOut,
+  Menu,
+  MessageSquareCode,
+  Moon,
+  Network,
+  Play,
+  Plus,
+  Puzzle,
+  RotateCw,
+  Square,
+  Sun,
+  Terminal,
+  Trash2,
+} from "lucide-react"
+import { useEffect, useState } from "react"
+import type { ProjectKind, ProjectSummaryDto } from "../shared/types.js"
+import { api, setOnUnauthorized } from "./api.js"
+import { CommandPalette } from "./CommandPalette.js"
+import { ConfigWorkspace } from "./ConfigWorkspace.js"
+import { CreateProjectModal } from "./CreateProjectModal.js"
+import { LogConsole } from "./LogConsole.js"
+import { NoticeCenterOverlay } from "./NoticeCenter.js"
+import { PluginManagerView } from "./PluginManagerView.js"
+import { TopologyView } from "./TopologyView.js"
+import { TtySandbox } from "./TtySandbox.js"
+import { Badge, Button, Card, Input, RuntimeBadge, StateBadge, ToastViewport } from "./ui.js"
+import { type NavTab, useUiStore } from "./ui-store.js"
+import { realtimeWs } from "./ws.js"
+
+const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard }> = [
+  { id: "overview", label: "项目总览", icon: LayoutDashboard },
+  { id: "config", label: "配置中心", icon: FileSliders },
+  { id: "topology", label: "连接拓扑", icon: Network },
+  { id: "logs", label: "实时日志", icon: Terminal },
+  { id: "tty", label: "WebTTY 沙盒", icon: MessageSquareCode },
+  { id: "plugins", label: "插件管理", icon: Puzzle },
+]
+
+export function App() {
+  const queryClient = useQueryClient()
+  const authenticated = useUiStore(s => s.authenticated)
+  const setAuthenticated = useUiStore(s => s.setAuthenticated)
+  const theme = useUiStore(s => s.theme)
+  const toggleTheme = useUiStore(s => s.toggleTheme)
+  const activeTab = useUiStore(s => s.activeTab)
+  const setActiveTab = useUiStore(s => s.setActiveTab)
+  const wsConnected = useUiStore(s => s.wsConnected)
+  const notices = useUiStore(s => s.notices)
+  const setNoticeDrawerOpen = useUiStore(s => s.setNoticeDrawerOpen)
+  const setCommandPaletteOpen = useUiStore(s => s.setCommandPaletteOpen)
+  const openCreateModal = useUiStore(s => s.openCreateModal)
+  const mobileSidebarOpen = useUiStore(s => s.mobileSidebarOpen)
+  const setMobileSidebarOpen = useUiStore(s => s.setMobileSidebarOpen)
+  const setProjects = useUiStore(s => s.setProjects)
+  const pushToast = useUiStore(s => s.pushToast)
+
+  useEffect(() => {
+    setOnUnauthorized(() => {
+      realtimeWs.stop()
+      setAuthenticated(false)
+    })
+    api
+      .getSession()
+      .then(res => setAuthenticated(res.authenticated))
+      .catch(() => setAuthenticated(false))
+    return () => setOnUnauthorized(null)
+  }, [setAuthenticated])
+
+  useEffect(() => {
+    if (authenticated) {
+      realtimeWs.start(queryClient)
+      api
+        .getProjects()
+        .then(list => setProjects(list))
+        .catch(() => {})
+    } else {
+      realtimeWs.stop()
+    }
+    return () => realtimeWs.stop()
+  }, [authenticated, queryClient, setProjects])
+
+  const metaQuery = useQuery({
+    queryKey: ["server-meta"],
+    queryFn: () => api.getMeta(),
+    enabled: Boolean(authenticated),
+  })
+
+  if (authenticated === null) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-zinc-50 dark:bg-zinc-950 text-zinc-500 text-sm">
+        正在验证控制台会话...
+      </div>
+    )
+  }
+
+  if (!authenticated) {
+    return (
+      <>
+        <LoginScreen onSuccess={() => setAuthenticated(true)} />
+        <ToastViewport />
+      </>
+    )
+  }
+
+  return (
+    <div className="min-h-screen flex bg-zinc-100/70 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100">
+      {/* Mobile Sidebar Backdrop */}
+      {mobileSidebarOpen && (
+        <div
+          onClick={() => setMobileSidebarOpen(false)}
+          className="fixed inset-0 z-30 bg-black/50 lg:hidden"
+        />
+      )}
+
+      {/* Left Sidebar Navigation */}
+      <aside
+        className={`fixed lg:static inset-y-0 left-0 z-40 w-64 shrink-0 border-r border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-zinc-950 flex flex-col justify-between transition-transform lg:translate-x-0 ${
+          mobileSidebarOpen ? "translate-x-0" : "-translate-x-full"
+        }`}
+      >
+        <div className="p-4 space-y-5">
+          <div className="flex items-center justify-between px-1">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-bold text-sm shadow-sm shadow-indigo-600/30">
+                P
+              </div>
+              <div>
+                <div className="text-sm font-bold tracking-tight">Philia WebUI</div>
+                <div className="text-[11px] text-zinc-500">
+                  {metaQuery.data?.backend === "philia-ts" ? "宿主联动模式" : "独立工作区模式"}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            <Button size="sm" variant="primary" onClick={() => openCreateModal("impl")}>
+              <Plus className="w-3.5 h-3.5" />
+              新建 Impl
+            </Button>
+            <Button size="sm" variant="secondary" onClick={() => openCreateModal("app")}>
+              <Plus className="w-3.5 h-3.5" />
+              新建 App
+            </Button>
+          </div>
+
+          <nav className="space-y-1">
+            {NAV_ITEMS.map(item => {
+              const Icon = item.icon
+              const active = activeTab === item.id
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition cursor-pointer ${
+                    active
+                      ? "bg-indigo-600 text-white shadow-xs"
+                      : "text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-100"
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Icon className="w-4 h-4" />
+                    {item.label}
+                  </span>
+                </button>
+              )
+            })}
+          </nav>
+        </div>
+
+        <div className="p-4 border-t border-zinc-200 dark:border-zinc-800/90 space-y-2 text-xs text-zinc-500">
+          <div className="flex items-center justify-between">
+            <span>实时总线</span>
+            {wsConnected ? (
+              <Badge tone="emerald">WS 在线</Badge>
+            ) : (
+              <Badge tone="amber">重连中...</Badge>
+            )}
+          </div>
+          {metaQuery.data && (
+            <div className="font-mono text-[11px] truncate" title={metaQuery.data.workspaceRoot}>
+              {metaQuery.data.workspaceRoot}
+            </div>
+          )}
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Top Header */}
+        <header className="sticky top-0 z-20 h-14 border-b border-zinc-200 dark:border-zinc-800/90 bg-white/85 dark:bg-zinc-950/85 backdrop-blur-md px-4 lg:px-6 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileSidebarOpen(true)}
+              className="lg:hidden p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <h1 className="text-sm font-semibold">
+              {NAV_ITEMS.find(n => n.id === activeTab)?.label}
+            </h1>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <Button size="sm" variant="outline" onClick={() => setCommandPaletteOpen(true)}>
+              <Command className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">快捷指令</span>
+              <kbd className="text-[10px] font-mono opacity-70">⌘K</kbd>
+            </Button>
+
+            <Button
+              size="sm"
+              variant={notices.length > 0 ? "warning" : "outline"}
+              onClick={() => setNoticeDrawerOpen(true)}
+            >
+              <Bell className="w-3.5 h-3.5" />
+              <span>通知</span>
+              {notices.length > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-amber-500 text-zinc-950 text-[11px] font-bold">
+                  {notices.length}
+                </span>
+              )}
+            </Button>
+
+            <Button size="sm" variant="ghost" onClick={toggleTheme} title="切换主题">
+              {theme === "dark" ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </Button>
+
+            <Button
+              size="sm"
+              variant="ghost"
+              title="退出登录"
+              onClick={async () => {
+                await api.logout().catch(() => {})
+                realtimeWs.stop()
+                setAuthenticated(false)
+                pushToast({ tone: "info", title: "已安全退出当前会话" })
+              }}
+            >
+              <LogOut className="w-4 h-4" />
+            </Button>
+          </div>
+        </header>
+
+        <main className="flex-1 p-4 lg:p-6 max-w-[1440px] w-full mx-auto">
+          {activeTab === "overview" && <OverviewDashboard />}
+          {activeTab === "config" && <ConfigWorkspace />}
+          {activeTab === "topology" && <TopologyView />}
+          {activeTab === "logs" && <LogConsole />}
+          {activeTab === "tty" && <TtySandbox />}
+          {activeTab === "plugins" && <PluginManagerView />}
+        </main>
+      </div>
+
+      <CreateProjectModal />
+      <NoticeCenterOverlay />
+      <CommandPalette />
+      <ToastViewport />
+    </div>
+  )
+}
+
+function OverviewDashboard() {
+  const queryClient = useQueryClient()
+  const projects = useUiStore(s => s.projects)
+  const notices = useUiStore(s => s.notices)
+  const selectProject = useUiStore(s => s.selectProject)
+  const openCreateModal = useUiStore(s => s.openCreateModal)
+  const setNoticeDrawerOpen = useUiStore(s => s.setNoticeDrawerOpen)
+  const pushToast = useUiStore(s => s.pushToast)
+
+  const actionMutation = useMutation({
+    mutationFn: async (opts: {
+      op: "start" | "stop" | "restart" | "delete"
+      kind: ProjectKind
+      name: string
+    }) => {
+      if (opts.op === "start") await api.startProject(opts.kind, opts.name)
+      else if (opts.op === "stop") await api.stopProject(opts.kind, opts.name)
+      else if (opts.op === "restart") await api.restartProject(opts.kind, opts.name)
+      else await api.deleteProject(opts.kind, opts.name)
+      return opts
+    },
+    onSuccess: async opts => {
+      const fresh = await api.getProjects()
+      useUiStore.getState().setProjects(fresh)
+      queryClient.invalidateQueries({ queryKey: ["topology"] })
+      const titles = {
+        start: "实例已启动",
+        stop: "实例已停止",
+        restart: "实例已完成重启",
+        delete: "实例已删除",
+      }
+      pushToast({ tone: "success", title: `${titles[opts.op]} (${opts.name})` })
+    },
+    onError: err => {
+      pushToast({ tone: "error", title: "项目操作失败", detail: (err as Error).message })
+    },
+  })
+
+  const implList = projects.filter(p => p.kind === "impl")
+  const appList = projects.filter(p => p.kind === "app")
+  const runningCount = projects.filter(
+    p => p.state === "RUNNING_CLEAN" || p.state === "RUNNING_DIRTY",
+  ).length
+
+  return (
+    <div className="space-y-6">
+      {/* Summary KPI Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <Card className="p-4">
+          <div className="text-xs text-zinc-500">运行中进程 / 总实例</div>
+          <div className="text-2xl font-bold mt-1 flex items-baseline gap-1.5">
+            <span className="text-emerald-500">{runningCount}</span>
+            <span className="text-sm font-normal text-zinc-400">/ {projects.length}</span>
+          </div>
+        </Card>
+        <Card className="p-4">
+          <div className="text-xs text-zinc-500">Impl 实现端适配器</div>
+          <div className="text-2xl font-bold mt-1">{implList.length}</div>
+        </Card>
+        <Card className="p-4">
+          <div className="text-xs text-zinc-500">App 应用端插件实例</div>
+          <div className="text-2xl font-bold mt-1">{appList.length}</div>
+        </Card>
+        <Card
+          className={`p-4 cursor-pointer transition ${
+            notices.length > 0 ? "border-amber-500/50 bg-amber-500/5" : ""
+          }`}
+        >
+          <div
+            onClick={() => setNoticeDrawerOpen(true)}
+            className="flex items-center justify-between"
+          >
+            <div>
+              <div className="text-xs text-zinc-500">待响应交互通知</div>
+              <div className="text-2xl font-bold mt-1 text-amber-500">{notices.length}</div>
+            </div>
+            <Activity className="w-5 h-5 text-zinc-400" />
+          </div>
+        </Card>
+      </div>
+
+      {/* Impl Section */}
+      <ProjectSectionGrid
+        title="Impl 实现端实例（平台协议对接）"
+        kind="impl"
+        items={implList}
+        busy={actionMutation.isPending}
+        onCreate={() => openCreateModal("impl")}
+        onSelectTab={(name, tab) => selectProject({ kind: "impl", instanceName: name }, tab)}
+        onAction={(op, name) => actionMutation.mutate({ op, kind: "impl", name })}
+      />
+
+      {/* App Section */}
+      <ProjectSectionGrid
+        title="App 应用端实例（功能插件与多协议桥接）"
+        kind="app"
+        items={appList}
+        busy={actionMutation.isPending}
+        onCreate={() => openCreateModal("app")}
+        onSelectTab={(name, tab) => selectProject({ kind: "app", instanceName: name }, tab)}
+        onAction={(op, name) => actionMutation.mutate({ op, kind: "app", name })}
+      />
+    </div>
+  )
+}
+
+function ProjectSectionGrid({
+  title,
+  items,
+  busy,
+  onCreate,
+  onSelectTab,
+  onAction,
+}: {
+  title: string
+  kind: ProjectKind
+  items: ProjectSummaryDto[]
+  busy: boolean
+  onCreate: () => void
+  onSelectTab: (name: string, tab: NavTab) => void
+  onAction: (op: "start" | "stop" | "restart" | "delete", name: string) => void
+}) {
+  return (
+    <section className="space-y-3">
+      <div className="flex items-center justify-between">
+        <h2 className="text-sm font-semibold">{title}</h2>
+        <Button size="xs" variant="secondary" onClick={onCreate}>
+          <Plus className="w-3.5 h-3.5" />
+          新建实例
+        </Button>
+      </div>
+
+      {items.length === 0 ? (
+        <Card className="p-8 text-center text-xs text-zinc-400">
+          暂无实例，点击右上角「新建实例」通过可视化 Schema 向导快速初始化。
+        </Card>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+          {items.map(p => {
+            const isRunning = p.state === "RUNNING_CLEAN" || p.state === "RUNNING_DIRTY"
+            return (
+              <Card key={p.instanceName} className="p-4 flex flex-col justify-between gap-4">
+                <div className="space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-base font-semibold truncate">{p.instanceName}</div>
+                      <div className="text-xs text-zinc-500 truncate">类型: {p.typeName}</div>
+                    </div>
+                    <StateBadge state={p.state} />
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <RuntimeBadge runtime={p.runtime} />
+                    {p.rpcType && (
+                      <Badge tone="neutral">
+                        {p.rpcType} · {p.rpcRole}
+                      </Badge>
+                    )}
+                    {p.noticeCount > 0 && <Badge tone="amber">{p.noticeCount} 条待办通知</Badge>}
+                  </div>
+
+                  {p.rpcTarget && (
+                    <div className="text-[11px] font-mono text-zinc-400 truncate">
+                      目标: {p.rpcTarget}
+                    </div>
+                  )}
+
+                  {p.lastError && (
+                    <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 px-2.5 py-1.5 text-xs text-rose-500 break-words">
+                      {p.lastError}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-zinc-200 dark:border-zinc-800">
+                  <div className="flex items-center gap-1.5">
+                    {isRunning ? (
+                      <>
+                        <Button
+                          size="xs"
+                          variant="danger"
+                          disabled={busy}
+                          onClick={() => onAction("stop", p.instanceName)}
+                        >
+                          <Square className="w-3 h-3" />
+                          停止
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant={p.dirtyConfig ? "warning" : "secondary"}
+                          disabled={busy}
+                          onClick={() => onAction("restart", p.instanceName)}
+                        >
+                          <RotateCw className="w-3 h-3" />
+                          重启
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        disabled={busy}
+                        onClick={() => onAction("start", p.instanceName)}
+                      >
+                        <Play className="w-3 h-3" />
+                        启动
+                      </Button>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => onSelectTab(p.instanceName, "config")}
+                    >
+                      配置
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => onSelectTab(p.instanceName, "logs")}
+                    >
+                      日志
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => {
+                        if (window.confirm(`确认删除项目 ${p.instanceName} 及其配置目录？`)) {
+                          onAction("delete", p.instanceName)
+                        }
+                      }}
+                    >
+                      <Trash2 className="w-3.5 h-3.5 text-rose-500" />
+                    </Button>
+                  </div>
+                </div>
+              </Card>
+            )
+          })}
+        </div>
+      )}
+    </section>
+  )
+}
+
+function LoginScreen({ onSuccess }: { onSuccess: () => void }) {
+  const [token, setToken] = useState("")
+  const pushToast = useUiStore(s => s.pushToast)
+
+  const loginMutation = useMutation({
+    mutationFn: () => api.login(token.trim()),
+    onSuccess: () => {
+      pushToast({ tone: "success", title: "认证通过，欢迎进入 Philia WebUI" })
+      onSuccess()
+    },
+    onError: err => {
+      pushToast({ tone: "error", title: "登录失败", detail: (err as Error).message })
+    },
+  })
+
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-zinc-100 dark:bg-zinc-950 p-4">
+      <Card className="w-full max-w-md p-6 space-y-5">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-2xl bg-indigo-600 text-white flex items-center justify-center font-bold text-lg shadow-md shadow-indigo-600/30">
+            P
+          </div>
+          <div>
+            <h1 className="text-base font-bold">Philia WebUI 管理控制台</h1>
+            <p className="text-xs text-zinc-500">基于 HttpOnly 会话与 CSPRNG 访问密钥保护</p>
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 p-3 text-xs text-zinc-600 dark:text-zinc-300 space-y-1">
+          <div>如何获取访问密钥 (Access Token)：</div>
+          <div>
+            1. 直接点击终端运行 <code className="font-mono">node . webui</code> 输出的免密登录链接；
+          </div>
+          <div>
+            2. 或查看工作区 <code className="font-mono">Project/WebUI/config.yml</code> 中的{" "}
+            <code className="font-mono">access_token</code> 字段。
+          </div>
+        </div>
+
+        <form
+          className="space-y-3"
+          onSubmit={e => {
+            e.preventDefault()
+            if (token.trim()) loginMutation.mutate()
+          }}
+        >
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium flex items-center gap-1.5">
+              <KeyRound className="w-3.5 h-3.5 text-indigo-500" />
+              访问密钥 (Access Token)
+            </label>
+            <Input
+              type="password"
+              placeholder="粘贴 access_token..."
+              value={token}
+              onChange={e => setToken(e.target.value)}
+            />
+          </div>
+          <Button
+            type="submit"
+            variant="primary"
+            className="w-full"
+            disabled={!token.trim()}
+            loading={loginMutation.isPending}
+          >
+            验证并进入控制台
+          </Button>
+        </form>
+      </Card>
+    </div>
+  )
+}

@@ -1,0 +1,14 @@
+{
+  "include": ["src/shared", "src/server", "src/bin.ts", "src/app.ts"],
+  "compilerOptions": {
+    "types": ["node"],
+    "rootDir": "src",
+    "outDir": "lib",
+    "strict": true,
+    "module": "nodenext",
+    "target": "es2024",
+    "declaration": true,
+    "allowSyntheticDefaultImports": true,
+    "skipLibCheck": true
+  }
+}

@@ -1,0 +1,268 @@
+import type {
+  LogFileCategoryDto,
+  LoggerEventDto,
+  NoticeDto,
+  PluginSummaryDto,
+  ProjectConfigResponseDto,
+  ProjectKind,
+  ProjectSummaryDto,
+  ProjectTemplateDto,
+  SchemaBundleDto,
+  TopologyGraphDto,
+  TtySegmentInput,
+  TtyStateDto,
+} from "../shared/types.js"
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public status: number,
+  ) {
+    super(message)
+    this.name = "ApiError"
+  }
+}
+
+let onUnauthorizedCallback: (() => void) | null = null
+
+export function setOnUnauthorized(cb: (() => void) | null) {
+  onUnauthorizedCallback = cb
+}
+
+async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers)
+  if (init.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json")
+  }
+  const res = await fetch(url, {
+    ...init,
+    credentials: "same-origin",
+    headers,
+  })
+  const data = await res.json().catch(() => ({}))
+  if (res.status === 401) {
+    onUnauthorizedCallback?.()
+    throw new ApiError(data?.error || "登录会话已失效，请重新认证", 401)
+  }
+  if (!res.ok || data?.ok === false) {
+    throw new ApiError(data?.error || `请求失败 (${res.status})`, res.status)
+  }
+  return data as T
+}
+
+export interface ServerMetaDto {
+  ok: true
+  bootId: string
+  backend: "philia-ts" | "standalone"
+  workspaceRoot: string
+  nodeVersion: string
+  platform: string
+}
+
+export const api = {
+  getSession: () => requestJson<{ ok: true; authenticated: boolean }>("/api/v1/auth/session"),
+  login: (token: string) =>
+    requestJson<{ ok: true; authenticated: boolean }>("/api/v1/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    }),
+  logout: () =>
+    requestJson<{ ok: true }>("/api/v1/auth/logout", {
+      method: "POST",
+    }),
+
+  getMeta: () => requestJson<ServerMetaDto>("/api/v1/meta"),
+
+  getTemplates: async () =>
+    (await requestJson<{ ok: true; templates: ProjectTemplateDto[] }>("/api/v1/templates"))
+      .templates,
+
+  getSchema: (kind: ProjectKind, typeName: string) =>
+    requestJson<{ ok: true } & SchemaBundleDto>(
+      `/api/v1/schemas/${kind}/${encodeURIComponent(typeName)}`,
+    ),
+
+  getProjects: async () =>
+    (await requestJson<{ ok: true; projects: ProjectSummaryDto[] }>("/api/v1/projects")).projects,
+
+  createProject: async (payload: {
+    kind: ProjectKind
+    typeName: string
+    instanceName: string
+    config: Record<string, any>
+    autoStart?: boolean
+  }) =>
+    (
+      await requestJson<{ ok: true; project: ProjectSummaryDto }>("/api/v1/projects", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      })
+    ).project,
+
+  getProjectConfig: (kind: ProjectKind, name: string) =>
+    requestJson<{ ok: true } & ProjectConfigResponseDto>(
+      `/api/v1/projects/${kind}/${encodeURIComponent(name)}/config`,
+    ),
+
+  validateProjectConfig: (
+    kind: ProjectKind,
+    name: string,
+    typeName: string,
+    config: Record<string, any>,
+  ) =>
+    requestJson<{
+      ok: true
+      valid: boolean
+      errors: Array<{ path: string; message: string }>
+      normalized: Record<string, any>
+    }>(`/api/v1/projects/${kind}/${encodeURIComponent(name)}/config/validate`, {
+      method: "POST",
+      body: JSON.stringify({ typeName, config }),
+    }),
+
+  saveProjectConfig: (
+    kind: ProjectKind,
+    name: string,
+    payload: { config?: Record<string, any>; rawYaml?: string },
+  ) =>
+    requestJson<{ ok: true } & ProjectConfigResponseDto>(
+      `/api/v1/projects/${kind}/${encodeURIComponent(name)}/config`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  startProject: (kind: ProjectKind, name: string) =>
+    requestJson<{ ok: true }>(`/api/v1/projects/${kind}/${encodeURIComponent(name)}/start`, {
+      method: "POST",
+    }),
+
+  stopProject: (kind: ProjectKind, name: string) =>
+    requestJson<{ ok: true }>(`/api/v1/projects/${kind}/${encodeURIComponent(name)}/stop`, {
+      method: "POST",
+    }),
+
+  restartProject: (kind: ProjectKind, name: string) =>
+    requestJson<{ ok: true }>(`/api/v1/projects/${kind}/${encodeURIComponent(name)}/restart`, {
+      method: "POST",
+    }),
+
+  deleteProject: (kind: ProjectKind, name: string) =>
+    requestJson<{ ok: true }>(`/api/v1/projects/${kind}/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    }),
+
+  getMemoryLogs: async (kind: ProjectKind, name: string, level = 0, lines = 400) =>
+    (
+      await requestJson<{ ok: true; events: LoggerEventDto[] }>(
+        `/api/v1/projects/${kind}/${encodeURIComponent(name)}/logs/memory?level=${level}&lines=${lines}`,
+      )
+    ).events,
+
+  getLogFiles: async (kind: ProjectKind, name: string) =>
+    (
+      await requestJson<{ ok: true; categories: LogFileCategoryDto[] }>(
+        `/api/v1/projects/${kind}/${encodeURIComponent(name)}/logs/files`,
+      )
+    ).categories,
+
+  getLogFileContent: (
+    kind: ProjectKind,
+    name: string,
+    category: string,
+    file: string,
+    lines = 2000,
+  ) =>
+    requestJson<{ ok: true; content: string; truncated: boolean; totalLines: number }>(
+      `/api/v1/projects/${kind}/${encodeURIComponent(name)}/logs/files/${encodeURIComponent(category)}/${encodeURIComponent(file)}?lines=${lines}`,
+    ),
+
+  getNotices: async () =>
+    (await requestJson<{ ok: true; notices: NoticeDto[] }>("/api/v1/notices")).notices,
+
+  handleNotice: (
+    kind: ProjectKind,
+    name: string,
+    id: string,
+    payload: { data?: string; revision?: number; action?: "submit" | "cancel" },
+  ) =>
+    requestJson<{ ok: true; result?: string }>(
+      `/api/v1/notices/${kind}/${encodeURIComponent(name)}/${encodeURIComponent(id)}/handle`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  getTopology: async () =>
+    (await requestJson<{ ok: true; topology: TopologyGraphDto }>("/api/v1/topology")).topology,
+
+  linkTopology: async (implName: string, appName: string) =>
+    (
+      await requestJson<{ ok: true; topology: TopologyGraphDto }>("/api/v1/topology/link", {
+        method: "POST",
+        body: JSON.stringify({ implName, appName }),
+      })
+    ).topology,
+
+  unlinkTopology: async (clientKey: string, rawPath: string) =>
+    (
+      await requestJson<{ ok: true; topology: TopologyGraphDto }>("/api/v1/topology/unlink", {
+        method: "POST",
+        body: JSON.stringify({ clientKey, rawPath }),
+      })
+    ).topology,
+
+  getPlugins: async () =>
+    (await requestJson<{ ok: true; plugins: PluginSummaryDto[] }>("/api/v1/plugins")).plugins,
+
+  scaffoldPlugin: async (name: string, runtime: "typescript" | "rust") =>
+    (
+      await requestJson<{ ok: true; plugins: PluginSummaryDto[] }>("/api/v1/plugins/scaffold", {
+        method: "POST",
+        body: JSON.stringify({ name, runtime }),
+      })
+    ).plugins,
+
+  buildPlugin: async (name: string) =>
+    (
+      await requestJson<{ ok: true; plugins: PluginSummaryDto[] }>(
+        `/api/v1/plugins/${encodeURIComponent(name)}/build`,
+        { method: "POST" },
+      )
+    ).plugins,
+
+  getTtyState: async () =>
+    (await requestJson<{ ok: true; tty: TtyStateDto }>("/api/v1/tty/state")).tty,
+
+  startTty: async () =>
+    (
+      await requestJson<{ ok: true; tty: TtyStateDto }>("/api/v1/tty/start", {
+        method: "POST",
+      })
+    ).tty,
+
+  stopTty: async () =>
+    (
+      await requestJson<{ ok: true; tty: TtyStateDto }>("/api/v1/tty/stop", {
+        method: "POST",
+      })
+    ).tty,
+
+  sendTtyMessage: async (payload: {
+    scene: "user" | "group"
+    senderId?: string
+    senderName?: string
+    senderRole?: "owner" | "admin" | "member"
+    groupId?: string
+    groupName?: string
+    segments: TtySegmentInput[]
+  }) =>
+    (
+      await requestJson<{ ok: true; tty: TtyStateDto }>("/api/v1/tty/send", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      })
+    ).tty,
+}

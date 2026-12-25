@@ -1,0 +1,150 @@
+import crypto from "node:crypto"
+import fss from "node:fs"
+import fs from "node:fs/promises"
+import Path from "node:path"
+import { ulid } from "ulid"
+import YAML from "yaml"
+
+/**
+ * 校验单级目录或文件名不含路径穿越字符
+ */
+export function assertSafeSegment(segment: string, label = "名称"): string {
+  const trimmed = segment.trim()
+  if (
+    !trimmed ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("\0") ||
+    Path.basename(trimmed) !== trimmed
+  ) {
+    throw Error(`非法的${label}: ${segment}`)
+  }
+  return trimmed
+}
+
+/**
+ * 校验目标路径严格限制在 baseDir 内部（含符号链接 realpath 校验）
+ */
+export async function resolveConfinedPath(baseDir: string, ...segments: string[]): Promise<string> {
+  for (const seg of segments) assertSafeSegment(seg, "路径段")
+  const absBase = Path.resolve(baseDir)
+  const realBase = await fs.realpath(absBase).catch(() => absBase)
+  const joined = Path.resolve(realBase, ...segments)
+  const existingTarget = await fs.realpath(joined).catch(() => {
+    const parent = Path.dirname(joined)
+    const realParent = fss.existsSync(parent) ? fss.realpathSync(parent) : parent
+    return Path.join(realParent, Path.basename(joined))
+  })
+  if (existingTarget !== realBase && !existingTarget.startsWith(realBase + Path.sep)) {
+    throw Error("禁止越界访问工作区外部文件")
+  }
+  return joined
+}
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v) && !(v instanceof URL)
+}
+
+export function normalizePlainObject(v: unknown): unknown {
+  if (v instanceof URL) return v.toString()
+  if (Array.isArray(v)) return v.map(normalizePlainObject)
+  if (isPlainRecord(v)) {
+    const sortedKeys = Object.keys(v).sort()
+    const out: Record<string, unknown> = {}
+    for (const k of sortedKeys) {
+      if (v[k] !== undefined) out[k] = normalizePlainObject(v[k])
+    }
+    return out
+  }
+  return v
+}
+
+export function computeConfigHash(cfg: unknown): string {
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify(normalizePlainObject(cfg ?? {})))
+    .digest("hex")
+    .slice(0, 16)
+}
+
+export function updateYamlPreservingComments(
+  rawYaml: string,
+  nextConfig: Record<string, unknown>,
+): string {
+  if (!rawYaml.trim()) return YAML.stringify(nextConfig)
+  let doc: YAML.Document
+  try {
+    doc = YAML.parseDocument(rawYaml)
+    if (doc.errors.length > 0) return YAML.stringify(nextConfig)
+  } catch {
+    return YAML.stringify(nextConfig)
+  }
+
+  const currentJs = doc.toJS({ maxAliasCount: 50 })
+  if (!isPlainRecord(currentJs)) return YAML.stringify(nextConfig)
+
+  const syncMap = (
+    curObj: Record<string, unknown>,
+    nextObj: Record<string, unknown>,
+    keyPath: string[],
+  ) => {
+    for (const key of Object.keys(curObj)) {
+      if (!(key in nextObj) || nextObj[key] === undefined) {
+        const p = [...keyPath, key]
+        if (doc.hasIn(p)) doc.deleteIn(p)
+      }
+    }
+    for (const [key, nextVal] of Object.entries(nextObj)) {
+      if (nextVal === undefined) continue
+      const p = [...keyPath, key]
+      const curVal = curObj[key]
+      const cleanVal = nextVal instanceof URL ? nextVal.toString() : nextVal
+      if (isPlainRecord(curVal) && isPlainRecord(cleanVal)) {
+        syncMap(curVal, cleanVal, p)
+      } else if (JSON.stringify(curVal) !== JSON.stringify(cleanVal)) {
+        doc.setIn(p, cleanVal)
+      }
+    }
+  }
+
+  syncMap(currentJs, nextConfig, [])
+  return doc.toString()
+}
+
+export async function writeYamlAtomicPreservingComments(
+  filePath: string,
+  nextConfig: Record<string, unknown>,
+  existingRawYaml?: string,
+): Promise<string> {
+  const prevRaw =
+    existingRawYaml ??
+    (fss.existsSync(filePath) ? await fs.readFile(filePath, "utf8").catch(() => "") : "")
+  const nextText = updateYamlPreservingComments(prevRaw, nextConfig)
+  const dir = Path.dirname(Path.resolve(filePath))
+  await fs.mkdir(dir, { recursive: true })
+  const tmpPath = Path.join(dir, `.${Path.basename(filePath)}.${process.pid}.${ulid()}.tmp`)
+  try {
+    const fh = await fs.open(tmpPath, "w", 0o600)
+    try {
+      await fh.writeFile(nextText, "utf8")
+      await fh.sync().catch(() => {})
+    } finally {
+      await fh.close()
+    }
+    try {
+      await fs.rename(tmpPath, filePath)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (code === "EBUSY" || code === "EXDEV" || code === "EPERM") {
+        await fs.writeFile(filePath, nextText, "utf8")
+      } else {
+        throw err
+      }
+    }
+  } finally {
+    await fs.rm(tmpPath, { force: true }).catch(() => {})
+  }
+  return nextText
+}

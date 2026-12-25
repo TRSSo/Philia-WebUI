@@ -1,0 +1,104 @@
+name: Build and Publish WebUI
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: latest
+          run_install: true
+
+      - name: Build server and SPA
+        run: pnpm run build
+
+      - name: Run test suite
+        run: pnpm test
+
+      - name: Package prebuilt lib and dist
+        if: github.ref == 'refs/heads/main'
+        run: |
+          pnpm pkg delete devDependencies
+          mkdir temp
+          cp -a lib dist LICENSE package.json README.md temp
+          sed -e '/\/lib/d' -e '/\/dist/d' .gitignore > temp/.gitignore
+          tar -C temp -cf "$RUNNER_TEMP/lib.tar" .
+          tar -C dist -czf "$RUNNER_TEMP/philia-webui-dist.tar.gz" .
+
+      - name: Upload library artifact
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: library
+          path: ${{ runner.temp }}/lib.tar
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload static SPA bundle
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: philia-webui-dist
+          path: ${{ runner.temp }}/philia-webui-dist.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download library
+        uses: actions/download-artifact@v8
+        with:
+          name: library
+          path: ${{ runner.temp }}
+
+      - name: Push to lib branch
+        run: |
+          git config user.name 'GitHub Actions Bot'
+          git config user.email 'actions@users.noreply.github.com'
+          git log -1 --format=%B "$GITHUB_SHA" > "$RUNNER_TEMP/lib-commit-message"
+          if git show-ref --verify --quiet refs/remotes/origin/lib; then
+            git switch -c lib --track origin/lib
+            git rm -r --ignore-unmatch .
+          else
+            git switch --orphan lib
+          fi
+          tar -xf "$RUNNER_TEMP/lib.tar"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -F "$RUNNER_TEMP/lib-commit-message"
+            git push origin HEAD:lib
+          fi

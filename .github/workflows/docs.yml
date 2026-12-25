@@ -1,0 +1,45 @@
+name: Publish Docs Branch
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'README.md'
+      - 'docs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Push documentation to docs branch
+        run: |
+          mkdir "$RUNNER_TEMP/docs"
+          cp -a README.md "$RUNNER_TEMP/docs/"
+          if [ -d docs ]; then
+            cp -a docs "$RUNNER_TEMP/docs/"
+          fi
+          git config user.name 'GitHub Actions Bot'
+          git config user.email 'actions@users.noreply.github.com'
+          git log -1 --format=%B "$GITHUB_SHA" > "$RUNNER_TEMP/docs-commit-message"
+          if git show-ref --verify --quiet refs/remotes/origin/docs; then
+            git switch -c docs --track origin/docs
+            git rm -r --ignore-unmatch .
+          else
+            git switch --orphan docs
+          fi
+          cp -a "$RUNNER_TEMP/docs/." .
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -F "$RUNNER_TEMP/docs-commit-message"
+            git push origin HEAD:docs
+          fi
