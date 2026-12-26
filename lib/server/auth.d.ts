@@ -30,8 +30,32 @@ export declare class AuthController {
         autoRestart?: boolean;
         alertWebhookUrl?: string;
         pluginRegistryUrl?: string;
+        sessionTtlHours?: number;
     });
     init(): Promise<WebUiServerConfig>;
+    getSettings(): {
+        trust_proxy: boolean;
+        public_url?: string;
+        auto_restart: boolean;
+        alert_webhook_url?: string;
+        plugin_registry_url?: string;
+        session_ttl_hours: number;
+    };
+    updateSettings(patch: {
+        trust_proxy?: boolean;
+        public_url?: string | null;
+        auto_restart?: boolean;
+        alert_webhook_url?: string | null;
+        plugin_registry_url?: string | null;
+        session_ttl_hours?: number;
+    }): Promise<{
+        trust_proxy: boolean;
+        public_url?: string;
+        auto_restart: boolean;
+        alert_webhook_url?: string;
+        plugin_registry_url?: string;
+        session_ttl_hours: number;
+    }>;
     private loadSessions;
     private persistSessions;
     verifyToken(candidate: string | undefined | null): boolean;

@@ -13,6 +13,7 @@ export interface StartWebUiOptions {
     autoRestart?: boolean;
     alertWebhookUrl?: string;
     pluginRegistryUrl?: string;
+    sessionTtlHours?: number;
     restartBaseDelayMs?: number;
 }
 export interface WebUiServerHandle {

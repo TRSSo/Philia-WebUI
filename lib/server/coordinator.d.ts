@@ -14,11 +14,12 @@ export declare class WorkspaceCoordinator {
     private pollTimer?;
     private zstdActiveCount;
     readonly selfProjectKey?: string;
-    readonly autoRestart: boolean;
-    readonly alertWebhookUrl?: string;
-    readonly pluginRegistryUrl?: string;
+    autoRestart: boolean;
+    alertWebhookUrl?: string;
+    pluginRegistryUrl?: string;
     readonly restartBaseDelayMs: number;
     private shuttingDown;
+    lastRemoteRegistryWarning?: string;
     private remoteMarketCache?;
     private ttyImpl;
     private ttyInstanceId;
@@ -33,6 +34,11 @@ export declare class WorkspaceCoordinator {
     private ttyTargetEndpoint?;
     private ttyLastError?;
     private ttyLastOpenCount;
+    updateSettings(patch: {
+        autoRestart?: boolean;
+        alertWebhookUrl?: string;
+        pluginRegistryUrl?: string;
+    }): void;
     constructor(workspaceRoot: string, opts?: {
         selfProjectKey?: string;
         autoRestart?: boolean;
@@ -100,6 +106,7 @@ export declare class WorkspaceCoordinator {
     stopProject(kind: ProjectKind, instanceName: string): Promise<void>;
     private stopProjectUnlocked;
     restartProject(kind: ProjectKind, instanceName: string): Promise<void>;
+    resetCrashLoop(kind: ProjectKind, instanceName: string, restart?: boolean): Promise<void>;
     deleteProject(kind: ProjectKind, instanceName: string): Promise<void>;
     listProjectSubPlugins(kind: ProjectKind, instanceName: string): Promise<SubPluginInfoDto[]>;
     setProjectSubPluginEnabled(kind: ProjectKind, instanceName: string, payload: {

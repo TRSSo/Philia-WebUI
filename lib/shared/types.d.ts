@@ -1,6 +1,14 @@
 import type { PhiliaJsonSchema, PhiliaOptionItem } from "./schema.js";
 export type ProjectKind = "impl" | "app";
-export type ProjectRuntimeState = "STOPPED" | "STARTING" | "RUNNING_CLEAN" | "RUNNING_DIRTY" | "STOPPING" | "RESTARTING" | "ERROR";
+export type ProjectRuntimeState = "STOPPED" | "STARTING" | "RUNNING_CLEAN" | "RUNNING_DIRTY" | "STOPPING" | "RESTARTING" | "CRASH_LOOP" | "ERROR";
+export interface WebUiSettingsDto {
+    trust_proxy: boolean;
+    public_url?: string;
+    auto_restart: boolean;
+    alert_webhook_url?: string;
+    plugin_registry_url?: string;
+    session_ttl_hours: number;
+}
 export interface ProjectMetricsDto {
     pid: number;
     startedAt: number;
@@ -56,6 +64,7 @@ export interface ProjectSummaryDto {
     dirtyConfig: boolean;
     isSelf?: boolean;
     lastError?: string;
+    restartAttemptCount?: number;
     metrics?: ProjectMetricsDto;
 }
 export interface ProjectTemplateDto {
