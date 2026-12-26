@@ -7,6 +7,7 @@ export interface WebUiPluginProjectConfig {
     host?: string;
     port?: number;
     access_token?: string;
+    viewer_token?: string;
     allowed_origins?: string[];
     session_ttl_hours?: number;
     trust_proxy?: boolean;

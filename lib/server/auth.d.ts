@@ -36,6 +36,7 @@ export declare class AuthController {
         pluginRegistryUrl?: string;
         sessionTtlHours?: number;
     });
+    private saveConfigToDisk;
     init(): Promise<WebUiServerConfig>;
     getSettings(): {
         trust_proxy: boolean;
@@ -65,8 +66,20 @@ export declare class AuthController {
     verifyToken(candidate: string | undefined | null): boolean;
     verifyViewerToken(candidate: string | undefined | null): boolean;
     resolveTokenRole(candidate: string | undefined | null): AuthRole | null;
+    private revokeViewerSessions;
+    getViewerTokenStatus(): {
+        enabled: boolean;
+    };
     rotateToken(newToken?: string): Promise<{
         token: string;
+        revokedCount: number;
+    }>;
+    updateViewerToken(opts?: {
+        newToken?: string;
+        enabled?: boolean;
+    }): Promise<{
+        enabled: boolean;
+        token?: string;
         revokedCount: number;
     }>;
     checkRateLimit(ip: string): boolean;
