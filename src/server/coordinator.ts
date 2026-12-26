@@ -102,6 +102,24 @@ const OFFICIAL_PLUGIN_MARKET: Array<Omit<PluginMarketCatalogItemDto, "installed"
     description: "Rust 原生高性能应用端插件工程模板，内置命令行 export-schema 与多协议支持",
     official: true,
   },
+  {
+    id: "Philia-WebUI",
+    name: "Philia-WebUI",
+    repoUrl: "https://github.com/TRSSo/Philia-WebUI.git",
+    runtime: "typescript",
+    kinds: ["app"],
+    description: "Philia 通用聊天应用框架 WebUI 可视化管理控制台，支持多实例运维、拓扑与 PWA",
+    official: true,
+  },
+  {
+    id: "ai-chat-plugin",
+    name: "ai-chat-plugin",
+    repoUrl: "https://gitee.com/jd66666/ai-chat-plugin.git",
+    runtime: "typescript",
+    kinds: ["app"],
+    description: "通用 AI 对话插件，支持多模型接入、上下文会话与工具调用扩展",
+    official: true,
+  },
 ]
 
 const CRASH_LOOP_WINDOW_MS = 120_000
@@ -119,7 +137,7 @@ interface ManagedProjectRuntime {
   kind: ProjectKind
   instanceName: string
   dir: string
-  transientState?: "STARTING" | "STOPPING" | "RESTARTING" | "ERROR"
+  transientState?: "STARTING" | "STOPPING" | "RESTARTING" | "CRASH_LOOP" | "ERROR"
   activeConfigHash?: string
   lastError?: string
   conn?: ManagerRpcConnection
@@ -220,11 +238,12 @@ export class WorkspaceCoordinator {
   private zstdActiveCount = 0
 
   readonly selfProjectKey?: string
-  readonly autoRestart: boolean
-  readonly alertWebhookUrl?: string
-  readonly pluginRegistryUrl?: string
+  autoRestart: boolean
+  alertWebhookUrl?: string
+  pluginRegistryUrl?: string
   readonly restartBaseDelayMs: number
   private shuttingDown = false
+  lastRemoteRegistryWarning?: string
   private remoteMarketCache?: {
     url: string
     fetchedAt: number
@@ -245,6 +264,27 @@ export class WorkspaceCoordinator {
   private ttyTargetEndpoint?: string
   private ttyLastError?: string
   private ttyLastOpenCount = 0
+
+  updateSettings(patch: {
+    autoRestart?: boolean
+    alertWebhookUrl?: string
+    pluginRegistryUrl?: string
+  }): void {
+    if (patch.autoRestart !== undefined) {
+      this.autoRestart = Boolean(patch.autoRestart)
+    }
+    if ("alertWebhookUrl" in patch) {
+      this.alertWebhookUrl = patch.alertWebhookUrl?.trim() || undefined
+    }
+    if ("pluginRegistryUrl" in patch) {
+      const next = patch.pluginRegistryUrl?.trim() || undefined
+      if (next !== this.pluginRegistryUrl) {
+        this.pluginRegistryUrl = next
+        this.remoteMarketCache = undefined
+        this.lastRemoteRegistryWarning = undefined
+      }
+    }
+  }
 
   constructor(
     public workspaceRoot: string,
@@ -353,7 +393,7 @@ export class WorkspaceCoordinator {
     const now = Date.now()
     rec.restartAttempts = rec.restartAttempts.filter(ts => now - ts < CRASH_LOOP_WINDOW_MS)
     if (rec.restartAttempts.length >= CRASH_LOOP_MAX_ATTEMPTS) {
-      rec.transientState = "ERROR"
+      rec.transientState = "CRASH_LOOP"
       rec.lastError = `异常掉线自动重启已熔断（${Math.round(CRASH_LOOP_WINDOW_MS / 1000)}s 内连续失败 ${CRASH_LOOP_MAX_ATTEMPTS} 次）`
       this.broadcastProjectsSnapshot().catch(() => {})
       this.sendAlertWebhook("crash_loop", {
@@ -774,8 +814,8 @@ export class WorkspaceCoordinator {
         state = rec.transientState
       } else if (isRunning) {
         state = dirty ? "RUNNING_DIRTY" : "RUNNING_CLEAN"
-      } else if (rec.transientState === "ERROR") {
-        state = "ERROR"
+      } else if (rec.transientState === "CRASH_LOOP" || rec.transientState === "ERROR") {
+        state = rec.transientState
       }
 
       let noticeCount = 0
@@ -828,6 +868,9 @@ export class WorkspaceCoordinator {
         dirtyConfig: dirty,
         ...(isSelf ? { isSelf: true } : {}),
         ...(rec.lastError ? { lastError: rec.lastError } : {}),
+        ...(rec.restartAttempts.length > 0
+          ? { restartAttemptCount: rec.restartAttempts.length }
+          : {}),
         ...(metrics ? { metrics } : {}),
       })
     }
@@ -1347,6 +1390,27 @@ export class WorkspaceCoordinator {
       await this.broadcastProjectsSnapshot()
       await this.stopProjectUnlocked(rec)
       await this.startProjectUnlocked(rec)
+    })
+  }
+
+  async resetCrashLoop(kind: ProjectKind, instanceName: string, restart = true): Promise<void> {
+    const rec = this.ensureRuntimeRecord(kind, instanceName)
+    this.assertNotSelfHostedTarget(rec, "重置熔断")
+    await this.runWithProjectLock(rec, async () => {
+      if (rec.restartTimer) {
+        clearTimeout(rec.restartTimer)
+        rec.restartTimer = undefined
+      }
+      rec.restartAttempts = []
+      rec.lastError = undefined
+      rec.userStopped = !restart
+      if (rec.transientState === "CRASH_LOOP" || rec.transientState === "ERROR") {
+        rec.transientState = undefined
+      }
+      await this.broadcastProjectsSnapshot()
+      if (restart) {
+        await this.startProjectUnlocked(rec)
+      }
     })
   }
 
@@ -2398,7 +2462,10 @@ export class WorkspaceCoordinator {
   private async fetchRemotePluginRegistry(): Promise<
     Array<Omit<PluginMarketCatalogItemDto, "installed">>
   > {
-    if (!this.pluginRegistryUrl) return []
+    if (!this.pluginRegistryUrl) {
+      this.lastRemoteRegistryWarning = undefined
+      return []
+    }
     const now = Date.now()
     if (
       this.remoteMarketCache &&
@@ -2416,13 +2483,24 @@ export class WorkspaceCoordinator {
           headers: { Accept: "application/json" },
           signal: controller.signal,
         })
-        if (!res.ok) return []
+        if (!res.ok) {
+          this.lastRemoteRegistryWarning = `远程插件市场索引请求失败 (HTTP ${res.status}): ${this.pluginRegistryUrl}`
+          return this.remoteMarketCache?.url === this.pluginRegistryUrl
+            ? this.remoteMarketCache.items
+            : []
+        }
         const raw = await res.json()
         const arr = Array.isArray(raw)
           ? raw
           : raw && typeof raw === "object" && Array.isArray((raw as any).plugins)
             ? (raw as any).plugins
+            : null
+        if (!arr) {
+          this.lastRemoteRegistryWarning = `远程插件市场索引格式无效 (期望 JSON 数组或 { plugins: [] }): ${this.pluginRegistryUrl}`
+          return this.remoteMarketCache?.url === this.pluginRegistryUrl
+            ? this.remoteMarketCache.items
             : []
+        }
         const items: Array<Omit<PluginMarketCatalogItemDto, "installed">> = []
         for (const entry of arr) {
           if (!entry || typeof entry !== "object") continue
@@ -2443,12 +2521,14 @@ export class WorkspaceCoordinator {
             official: Boolean(entry.official),
           })
         }
+        this.lastRemoteRegistryWarning = undefined
         this.remoteMarketCache = { url: this.pluginRegistryUrl, fetchedAt: now, items }
         return items
       } finally {
         clearTimeout(timer)
       }
-    } catch {
+    } catch (err) {
+      this.lastRemoteRegistryWarning = `远程插件市场索引拉取失败: ${(err as Error)?.message ?? String(err)}`
       return this.remoteMarketCache?.url === this.pluginRegistryUrl
         ? this.remoteMarketCache.items
         : []

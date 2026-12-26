@@ -204,6 +204,18 @@ export class Project {
             order: 17,
           },
         },
+        session_ttl_hours: {
+          type: "integer",
+          minimum: 1,
+          default: 168,
+          title: "会话有效期（小时）",
+          description: "控制台登录会话 Cookie 的有效时长（小时），默认 168 小时（7 天）",
+          "x-philia": {
+            title: "会话有效期（小时）",
+            widget: "number",
+            order: 18,
+          },
+        },
       },
     }
   }
@@ -267,6 +279,7 @@ export class Project {
       autoRestart: this.config.auto_restart,
       alertWebhookUrl: this.config.alert_webhook_url,
       pluginRegistryUrl: this.config.plugin_registry_url,
+      sessionTtlHours: this.config.session_ttl_hours,
     })
 
     const logInfo = this.logger?.info ? this.logger.info.bind(this.logger) : console.log

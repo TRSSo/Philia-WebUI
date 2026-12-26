@@ -17,6 +17,7 @@ import {
   Puzzle,
   Radio,
   RotateCw,
+  Settings,
   Square,
   Sun,
   Terminal,
@@ -24,7 +25,12 @@ import {
   Upload,
 } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
-import type { ProjectKind, ProjectSummaryDto, WorkspaceBackupBundleDto } from "../shared/types.js"
+import type {
+  ProjectKind,
+  ProjectSummaryDto,
+  WebUiSettingsDto,
+  WorkspaceBackupBundleDto,
+} from "../shared/types.js"
 import { api, setOnUnauthorized } from "./api.js"
 import { CommandPalette } from "./CommandPalette.js"
 import { ConfigWorkspace } from "./ConfigWorkspace.js"
@@ -35,7 +41,16 @@ import { PacketSnifferDrawer } from "./PacketSnifferDrawer.js"
 import { PluginManagerView } from "./PluginManagerView.js"
 import { TopologyView } from "./TopologyView.js"
 import { TtySandbox } from "./TtySandbox.js"
-import { Badge, Button, Card, Input, RuntimeBadge, StateBadge, ToastViewport } from "./ui.js"
+import {
+  Badge,
+  Button,
+  Card,
+  Input,
+  RuntimeBadge,
+  StateBadge,
+  SwitchToggle,
+  ToastViewport,
+} from "./ui.js"
 import { type NavTab, toProjectKey, useUiStore } from "./ui-store.js"
 import { realtimeWs } from "./ws.js"
 
@@ -52,6 +67,7 @@ const MOBILE_NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDa
   { id: "overview", label: "概览", icon: LayoutDashboard },
   { id: "config", label: "配置", icon: FileSliders },
   { id: "topology", label: "拓扑", icon: Network },
+  { id: "logs", label: "日志", icon: Terminal },
   { id: "tty", label: "终端", icon: MessageSquareCode },
   { id: "plugins", label: "插件", icon: Puzzle },
 ]
@@ -79,6 +95,7 @@ export function App() {
   const setProjects = useUiStore(s => s.setProjects)
   const pushToast = useUiStore(s => s.pushToast)
   const [tokenModalOpen, setTokenModalOpen] = useState(false)
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false)
 
   useEffect(() => {
     setOnUnauthorized(() => {
@@ -249,6 +266,15 @@ export function App() {
             <Button
               size="sm"
               variant="ghost"
+              title="WebUI 系统设置"
+              onClick={() => setSettingsModalOpen(true)}
+            >
+              <Settings className="w-4 h-4" />
+            </Button>
+
+            <Button
+              size="sm"
+              variant="ghost"
               title="轮换访问密钥"
               onClick={() => setTokenModalOpen(true)}
             >
@@ -290,7 +316,7 @@ export function App() {
         aria-label="移动端底部导航"
         className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-zinc-200 dark:border-zinc-800 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)]"
       >
-        <div className="grid grid-cols-5 h-14">
+        <div className="grid grid-cols-6 h-14">
           {MOBILE_NAV_ITEMS.map(item => {
             const Icon = item.icon
             const active = activeTab === item.id
@@ -313,12 +339,176 @@ export function App() {
         </div>
       </nav>
 
+      {settingsModalOpen && <WebUiSettingsModal onClose={() => setSettingsModalOpen(false)} />}
       {tokenModalOpen && <RotateTokenModal onClose={() => setTokenModalOpen(false)} />}
       <CreateProjectModal />
       <NoticeCenterOverlay />
       <PacketSnifferDrawer />
       <CommandPalette />
       <ToastViewport />
+    </div>
+  )
+}
+
+function WebUiSettingsModal({ onClose }: { onClose: () => void }) {
+  const queryClient = useQueryClient()
+  const pushToast = useUiStore(s => s.pushToast)
+  const settingsQuery = useQuery({
+    queryKey: ["webui-settings"],
+    queryFn: () => api.getSettings(),
+  })
+
+  const [form, setForm] = useState<WebUiSettingsDto>({
+    trust_proxy: false,
+    public_url: "",
+    auto_restart: false,
+    alert_webhook_url: "",
+    plugin_registry_url: "",
+    session_ttl_hours: 168,
+  })
+
+  useEffect(() => {
+    if (settingsQuery.data) {
+      setForm({
+        trust_proxy: settingsQuery.data.trust_proxy,
+        public_url: settingsQuery.data.public_url ?? "",
+        auto_restart: settingsQuery.data.auto_restart,
+        alert_webhook_url: settingsQuery.data.alert_webhook_url ?? "",
+        plugin_registry_url: settingsQuery.data.plugin_registry_url ?? "",
+        session_ttl_hours: settingsQuery.data.session_ttl_hours,
+      })
+    }
+  }, [settingsQuery.data])
+
+  const saveMutation = useMutation({
+    mutationFn: () =>
+      api.updateSettings({
+        trust_proxy: form.trust_proxy,
+        public_url: form.public_url?.trim() || undefined,
+        auto_restart: form.auto_restart,
+        alert_webhook_url: form.alert_webhook_url?.trim() || undefined,
+        plugin_registry_url: form.plugin_registry_url?.trim() || undefined,
+        session_ttl_hours: Number(form.session_ttl_hours) || 168,
+      }),
+    onSuccess: updated => {
+      queryClient.setQueryData(["webui-settings"], updated)
+      queryClient.invalidateQueries({ queryKey: ["plugin-market"] })
+      pushToast({
+        tone: "success",
+        title: "WebUI 系统设置已保存并热生效",
+        detail: "已原子写回 config.yml 并在内存中即时更新",
+      })
+      onClose()
+    },
+    onError: err => {
+      pushToast({ tone: "error", title: "保存设置失败", detail: (err as Error).message })
+    },
+  })
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+      <Card className="w-full max-w-lg p-5 space-y-4 max-h-[90dvh] overflow-y-auto">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold flex items-center gap-2">
+            <Settings className="w-4 h-4 text-indigo-500" />
+            WebUI 系统设置
+          </h2>
+          <Button size="xs" variant="ghost" onClick={onClose}>
+            关闭
+          </Button>
+        </div>
+
+        <p className="text-xs text-zinc-500 dark:text-zinc-400">
+          修改后将原子写回 <code className="font-mono">config.yml</code>{" "}
+          并立即在内存中热更新生效，无需重启服务。
+        </p>
+
+        <div className="space-y-3.5 text-xs">
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-zinc-200 dark:border-zinc-800 p-3">
+            <div>
+              <div className="font-medium text-sm">信任反向代理头 (trust_proxy)</div>
+              <div className="text-zinc-500 mt-0.5">
+                启用后信任 <code className="font-mono">x-forwarded-proto</code> 设置 Secure Cookie
+              </div>
+            </div>
+            <SwitchToggle
+              checked={form.trust_proxy}
+              onCheckedChange={checked => setForm(prev => ({ ...prev, trust_proxy: checked }))}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="font-medium">公网访问地址 (public_url)</label>
+            <Input
+              placeholder="例如 https://panel.example.com（留空则不限制）"
+              value={form.public_url ?? ""}
+              onChange={e => setForm(prev => ({ ...prev, public_url: e.target.value }))}
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-zinc-200 dark:border-zinc-800 p-3">
+            <div>
+              <div className="font-medium text-sm">异常掉线自动拉起 (auto_restart)</div>
+              <div className="text-zinc-500 mt-0.5">
+                意外断开时指数退避重启，120s 内超过 5 次触发熔断保护
+              </div>
+            </div>
+            <SwitchToggle
+              checked={form.auto_restart}
+              onCheckedChange={checked => setForm(prev => ({ ...prev, auto_restart: checked }))}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="font-medium">告警 Webhook 地址 (alert_webhook_url)</label>
+            <Input
+              placeholder="支持通用 JSON POST 或 Bark 推送地址"
+              value={form.alert_webhook_url ?? ""}
+              onChange={e => setForm(prev => ({ ...prev, alert_webhook_url: e.target.value }))}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="font-medium">远程插件市场索引 URL (plugin_registry_url)</label>
+            <Input
+              placeholder="可选，拉取远程 JSON 插件目录并与官方市场合并"
+              value={form.plugin_registry_url ?? ""}
+              onChange={e => setForm(prev => ({ ...prev, plugin_registry_url: e.target.value }))}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="font-medium">会话有效期（小时）(session_ttl_hours)</label>
+            <Input
+              type="number"
+              min={1}
+              step={1}
+              value={String(form.session_ttl_hours)}
+              onChange={e =>
+                setForm(prev => ({
+                  ...prev,
+                  session_ttl_hours: Math.max(1, Math.floor(Number(e.target.value) || 1)),
+                }))
+              }
+            />
+          </div>
+        </div>
+
+        <div className="flex justify-end gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-800">
+          <Button size="sm" variant="outline" onClick={onClose}>
+            取消
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            loading={saveMutation.isPending}
+            disabled={settingsQuery.isLoading}
+            onClick={() => saveMutation.mutate()}
+          >
+            保存并生效
+          </Button>
+        </div>
+      </Card>
     </div>
   )
 }
@@ -409,13 +599,14 @@ function OverviewDashboard() {
 
   const actionMutation = useMutation({
     mutationFn: async (opts: {
-      op: "start" | "stop" | "restart" | "delete"
+      op: "start" | "stop" | "restart" | "reset_crash_loop" | "delete"
       kind: ProjectKind
       name: string
     }) => {
       if (opts.op === "start") await api.startProject(opts.kind, opts.name)
       else if (opts.op === "stop") await api.stopProject(opts.kind, opts.name)
       else if (opts.op === "restart") await api.restartProject(opts.kind, opts.name)
+      else if (opts.op === "reset_crash_loop") await api.resetCrashLoop(opts.kind, opts.name, true)
       else await api.deleteProject(opts.kind, opts.name)
       return opts
     },
@@ -427,6 +618,7 @@ function OverviewDashboard() {
         start: "实例已启动",
         stop: "实例已停止",
         restart: "实例已完成重启",
+        reset_crash_loop: "已重置熔断并尝试重启",
         delete: "实例已删除",
       }
       pushToast({ tone: "success", title: `${titles[opts.op]} (${opts.name})` })
@@ -589,7 +781,7 @@ function ProjectSectionGrid({
   onCreate: () => void
   onSelectTab: (name: string, tab: NavTab) => void
   onOpenSniffer: (name: string) => void
-  onAction: (op: "start" | "stop" | "restart" | "delete", name: string) => void
+  onAction: (op: "start" | "stop" | "restart" | "reset_crash_loop" | "delete", name: string) => void
 }) {
   return (
     <section className="space-y-3">
@@ -690,6 +882,16 @@ function ProjectSectionGrid({
                           重启
                         </Button>
                       </>
+                    ) : p.state === "CRASH_LOOP" ? (
+                      <Button
+                        size="xs"
+                        variant="warning"
+                        disabled={busy || Boolean(p.isSelf)}
+                        onClick={() => onAction("reset_crash_loop", p.instanceName)}
+                      >
+                        <RotateCw className="w-3 h-3" />
+                        重置熔断并重启
+                      </Button>
                     ) : (
                       <Button
                         size="xs"
