@@ -1,5 +1,5 @@
 import { type PhiliaOptionItem } from "../shared/schema.js";
-import type { LogFileCategoryDto, LoggerEventDto, NoticeDto, PluginMarketCatalogItemDto, PluginSummaryDto, ProjectConfigResponseDto, ProjectKind, ProjectMetricsDto, ProjectSummaryDto, ProjectTemplateDto, SchemaBundleDto, SubPluginInfoDto, TopologyGraphDto, TtySegmentInput, TtySimulateEventInput, TtyStateDto, WorkspaceBackupBundleDto, WsServerFrame } from "../shared/types.js";
+import type { LogFileCategoryDto, LoggerEventDto, NoticeDto, PluginMarketCatalogItemDto, PluginSummaryDto, ProjectConfigResponseDto, ProjectKind, ProjectMetricsDto, ProjectSummaryDto, ProjectTemplateDto, SchemaBundleDto, SubPluginInfoDto, TopologyGraphDto, TtyModeConfig, TtySegmentInput, TtySimulateEventInput, TtyStateDto, TtyTargetOptionDto, WorkspaceBackupBundleDto, WsServerFrame } from "../shared/types.js";
 import { type HostPhiliaModules } from "./host-bridge.js";
 export declare class WorkspaceCoordinator {
     workspaceRoot: string;
@@ -13,14 +13,42 @@ export declare class WorkspaceCoordinator {
     private packetFlushTimer?;
     private pollTimer?;
     private zstdActiveCount;
+    readonly selfProjectKey?: string;
+    readonly autoRestart: boolean;
+    readonly alertWebhookUrl?: string;
+    readonly pluginRegistryUrl?: string;
+    readonly restartBaseDelayMs: number;
+    private shuttingDown;
+    private remoteMarketCache?;
     private ttyImpl;
+    private ttyInstanceId;
     private ttyMessages;
     private ttyPendingRequests;
     private ttyRunning;
     private ttyListenPath;
-    constructor(workspaceRoot: string);
+    private ttyWsPort?;
+    private ttyRole;
+    private ttyTransport;
+    private ttyTargetKey?;
+    private ttyTargetEndpoint?;
+    private ttyLastError?;
+    private ttyLastOpenCount;
+    constructor(workspaceRoot: string, opts?: {
+        selfProjectKey?: string;
+        autoRestart?: boolean;
+        alertWebhookUrl?: string;
+        pluginRegistryUrl?: string;
+        restartBaseDelayMs?: number;
+    });
     init(): Promise<void>;
     shutdown(): Promise<void>;
+    sendAlertWebhook(event: "crash_loop" | "notice", payload: {
+        title: string;
+        body: string;
+        projectKey?: string;
+        noticeId?: string;
+    }): Promise<boolean>;
+    private handleUnexpectedDisconnect;
     onBroadcast(cb: (frame: WsServerFrame) => void): () => void;
     private emit;
     private workspacePluginDirs;
@@ -65,7 +93,9 @@ export declare class WorkspaceCoordinator {
         config?: Record<string, any>;
         rawYaml?: string;
     }): Promise<ProjectConfigResponseDto>;
+    private assertNotSelfHostedTarget;
     startProject(kind: ProjectKind, instanceName: string): Promise<void>;
+    private startProjectUnlocked;
     private resolvePhiliaRunCommand;
     stopProject(kind: ProjectKind, instanceName: string): Promise<void>;
     private stopProjectUnlocked;
@@ -105,13 +135,21 @@ export declare class WorkspaceCoordinator {
     }): Promise<{
         result?: string;
     }>;
+    private buildServerEndpointInfo;
+    private buildClientTargetTokens;
+    private queryLiveConnectionsMap;
     buildTopologyGraph(): Promise<TopologyGraphDto>;
     private matchTopologyTarget;
+    private allocateUnusedWsPort;
     linkTopologyProjects(implName: string, appName: string): Promise<TopologyGraphDto>;
     unlinkTopologyEdge(clientKey: string, rawPath: string): Promise<TopologyGraphDto>;
     private inspectPluginGitMeta;
     listPlugins(): Promise<PluginSummaryDto[]>;
-    listPluginMarket(): Promise<PluginMarketCatalogItemDto[]>;
+    private fetchRemotePluginRegistry;
+    listPluginMarket(filter?: {
+        runtime?: "typescript" | "rust";
+        q?: string;
+    }): Promise<PluginMarketCatalogItemDto[]>;
     private validateGitRepoUrl;
     installGitPlugin(opts: {
         repoUrl: string;
@@ -132,10 +170,16 @@ export declare class WorkspaceCoordinator {
         runtime: "typescript" | "rust";
     }): Promise<PluginSummaryDto[]>;
     buildWorkspacePlugin(name: string): Promise<PluginSummaryDto[]>;
+    private countOpenTtyClients;
+    private collectTtyPeers;
     getTtyState(): TtyStateDto;
+    clearTtySandboxMessages(): TtyStateDto;
+    listTtyTargets(): Promise<TtyTargetOptionDto[]>;
+    private resolveConnectTargetForServerProject;
     private appendTtyBubble;
-    startTtySandbox(): Promise<TtyStateDto>;
+    startTtySandbox(reqCfg?: TtyModeConfig): Promise<TtyStateDto>;
     stopTtySandbox(): Promise<TtyStateDto>;
+    private ensureTtyReadyForDispatch;
     sendTtySandboxMessage(input: {
         scene: "user" | "group";
         senderId?: string;

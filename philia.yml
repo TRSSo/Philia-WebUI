@@ -1,0 +1,109 @@
+name: Philia-WebUI
+runtime: typescript
+type: app
+desc: Philia 通用聊天应用框架 WebUI 可视化管理控制台
+schema:
+  $schema: https://json-schema.org/draft/2020-12/schema
+  type: object
+  title: Philia WebUI 托管服务配置
+  required:
+    - id
+    - name
+    - host
+    - port
+  properties:
+    id:
+      type: string
+      minLength: 1
+      x-philia:
+        title: 项目实例 ID
+        autoGenerate: ulid
+        readonly: true
+        widget: hidden
+        order: 1
+    name:
+      type: string
+      minLength: 1
+      default: Philia-WebUI
+      x-philia:
+        title: 插件名称
+        readonly: true
+        skipInWizard: true
+        order: 2
+    host:
+      type: string
+      default: 127.0.0.1
+      title: WebUI 监听地址
+      x-philia:
+        title: WebUI 监听地址
+        prompt: "请输入 WebUI 监听地址:"
+        widget: text
+        order: 10
+    port:
+      type: integer
+      minimum: 1
+      maximum: 65535
+      default: 2530
+      title: WebUI 监听端口
+      x-philia:
+        title: WebUI 监听端口
+        prompt: "请输入 WebUI 监听端口:"
+        widget: port
+        order: 11
+    access_token:
+      type: string
+      title: 访问密钥 (Access Token)
+      description: 留空则首次启动时自动生成高强度随机密钥并写回配置文件
+      x-philia:
+        title: 访问密钥 (可选，留空自动生成)
+        prompt: "请输入自定义访问密钥 (直接回车自动生成):"
+        widget: password
+        secret: true
+        omitIfEmpty: true
+        order: 12
+    trust_proxy:
+      type: boolean
+      default: false
+      title: 信任反向代理头
+      description: 启用后才信任 x-forwarded-proto 设置 HTTPS Secure Cookie
+      x-philia:
+        title: 信任反向代理 (x-forwarded-proto)
+        widget: checkbox
+        order: 13
+    public_url:
+      type: string
+      title: 公网访问地址
+      description: 可选，用于反向代理场景自动放行 WebSocket Origin 校验
+      x-philia:
+        title: 公网访问地址 (可选)
+        widget: text
+        omitIfEmpty: true
+        order: 14
+    auto_restart:
+      type: boolean
+      default: false
+      title: 异常掉线自动拉起
+      description: 受管实例意外断开 Manager 连接时指数退避重启（120s 内超过 5 次触发熔断）
+      x-philia:
+        title: 异常崩溃自动重启守护
+        widget: checkbox
+        order: 15
+    alert_webhook_url:
+      type: string
+      title: 告警 Webhook URL
+      description: 支持通用 JSON POST 或 Bark 推送地址，用于崩溃熔断与紧急扫码/滑块通知
+      x-philia:
+        title: 告警 Webhook 地址 (可选)
+        widget: text
+        secret: true
+        omitIfEmpty: true
+        order: 16
+    plugin_registry_url:
+      type: string
+      title: 远程插件市场索引 URL
+      description: 可选，拉取远程 JSON 插件目录并与内置官方精选市场合并
+      x-philia:
+        title: 远程插件市场索引 URL (可选)
+        widget: text
+        omitIfEmpty: true
+        order: 17

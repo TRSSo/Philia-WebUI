@@ -6,6 +6,14 @@ export interface StartWebUiOptions {
     port?: number;
     token?: string;
     staticDir?: string;
+    configPath?: string;
+    selfProjectKey?: string;
+    trustProxy?: boolean;
+    publicUrl?: string;
+    autoRestart?: boolean;
+    alertWebhookUrl?: string;
+    pluginRegistryUrl?: string;
+    restartBaseDelayMs?: number;
 }
 export interface WebUiServerHandle {
     url: string;

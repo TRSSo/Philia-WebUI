@@ -6,21 +6,39 @@ export interface WebUiServerConfig {
     access_token: string;
     allowed_origins: string[];
     session_ttl_hours: number;
+    trust_proxy: boolean;
+    public_url?: string;
+    auto_restart: boolean;
+    alert_webhook_url?: string;
+    plugin_registry_url?: string;
 }
 export declare class AuthController {
     workspaceRoot: string;
     private overrides;
     config: WebUiServerConfig;
     configPath: string;
+    sessionsPath: string;
     private sessions;
     private failedAttempts;
     constructor(workspaceRoot: string, overrides?: {
         host?: string;
         port?: number;
         token?: string;
+        configPath?: string;
+        trustProxy?: boolean;
+        publicUrl?: string;
+        autoRestart?: boolean;
+        alertWebhookUrl?: string;
+        pluginRegistryUrl?: string;
     });
     init(): Promise<WebUiServerConfig>;
+    private loadSessions;
+    private persistSessions;
     verifyToken(candidate: string | undefined | null): boolean;
+    rotateToken(newToken?: string): Promise<{
+        token: string;
+        revokedCount: number;
+    }>;
     checkRateLimit(ip: string): boolean;
     recordFailure(ip: string): void;
     clearFailures(ip: string): void;
@@ -34,6 +52,9 @@ export declare class AuthController {
     isAuthenticatedRequest(headers: {
         cookie?: string;
         authorization?: string;
+    }): boolean;
+    isSecureRequest(headers: {
+        xForwardedProto?: string;
     }): boolean;
     buildSetCookieHeader(sid: string, maxAgeSec: number, isHttps?: boolean): string;
     buildClearCookieHeader(): string;
