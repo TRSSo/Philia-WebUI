@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
+  AlertTriangle,
   CheckCircle2,
   DownloadCloud,
   GitBranch,
@@ -27,6 +28,7 @@ export function PluginManagerView() {
   const [customGitBranch, setCustomGitBranch] = useState("")
   const [marketRuntime, setMarketRuntime] = useState<"all" | "typescript" | "rust">("all")
   const [marketQueryText, setMarketQueryText] = useState("")
+  const [installingId, setInstallingId] = useState<string | null>(null)
 
   const runningApps = projects.filter(
     p => p.kind === "app" && (p.state === "RUNNING_CLEAN" || p.state === "RUNNING_DIRTY"),
@@ -52,7 +54,7 @@ export function PluginManagerView() {
   const marketQuery = useQuery({
     queryKey: ["plugin-market", marketRuntime, marketQueryText],
     queryFn: () =>
-      api.getPluginMarket({
+      api.getPluginMarketWithMeta({
         runtime: marketRuntime,
         q: marketQueryText,
       }),
@@ -66,7 +68,17 @@ export function PluginManagerView() {
   })
 
   const installGitMutation = useMutation({
-    mutationFn: (payload: { repoUrl: string; branch?: string }) => api.installGitPlugin(payload),
+    mutationFn: (payload: { repoUrl: string; branch?: string; cardId?: string }) =>
+      api.installGitPlugin({
+        repoUrl: payload.repoUrl,
+        ...(payload.branch ? { branch: payload.branch } : {}),
+      }),
+    onMutate: payload => {
+      setInstallingId(payload.cardId ?? "__custom__")
+    },
+    onSettled: () => {
+      setInstallingId(null)
+    },
     onSuccess: res => {
       queryClient.setQueryData(["plugins"], res.plugins)
       queryClient.invalidateQueries({ queryKey: ["plugin-market"] })
@@ -165,7 +177,8 @@ export function PluginManagerView() {
   })
 
   const plugins = pluginsQuery.data ?? []
-  const catalog = marketQuery.data ?? []
+  const catalog = marketQuery.data?.catalog ?? []
+  const remoteRegistryWarning = marketQuery.data?.remoteRegistryWarning
   const subPlugins = subPluginsQuery.data ?? []
 
   return (
@@ -210,6 +223,13 @@ export function PluginManagerView() {
           </div>
         </div>
 
+        {remoteRegistryWarning && (
+          <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300 flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span className="break-words">{remoteRegistryWarning}</span>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           {catalog.map(item => (
             <div
@@ -240,8 +260,11 @@ export function PluginManagerView() {
                   <Button
                     size="xs"
                     variant="primary"
-                    loading={installGitMutation.isPending}
-                    onClick={() => installGitMutation.mutate({ repoUrl: item.repoUrl })}
+                    loading={installingId === item.id}
+                    disabled={installingId !== null && installingId !== item.id}
+                    onClick={() =>
+                      installGitMutation.mutate({ repoUrl: item.repoUrl, cardId: item.id })
+                    }
                   >
                     <DownloadCloud className="w-3.5 h-3.5" />
                     一键安装
@@ -270,11 +293,14 @@ export function PluginManagerView() {
           <Button
             size="md"
             variant="secondary"
-            disabled={!customGitUrl.trim()}
-            loading={installGitMutation.isPending}
+            disabled={
+              !customGitUrl.trim() || (installingId !== null && installingId !== "__custom__")
+            }
+            loading={installingId === "__custom__"}
             onClick={() =>
               installGitMutation.mutate({
                 repoUrl: customGitUrl.trim(),
+                cardId: "__custom__",
                 ...(customGitBranch.trim() ? { branch: customGitBranch.trim() } : {}),
               })
             }

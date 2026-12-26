@@ -157,6 +157,13 @@ export function StateBadge({ state }: { state: ProjectRuntimeState }) {
           停止中
         </Badge>
       )
+    case "CRASH_LOOP":
+      return (
+        <Badge tone="rose">
+          <AlertTriangle className="w-3 h-3" />
+          熔断保护
+        </Badge>
+      )
     case "ERROR":
       return (
         <Badge tone="rose">

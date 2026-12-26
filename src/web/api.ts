@@ -17,6 +17,7 @@ import type {
   TtySimulateEventInput,
   TtyStateDto,
   TtyTargetOptionDto,
+  WebUiSettingsDto,
   WorkspaceBackupBundleDto,
 } from "../shared/types.js"
 
@@ -84,6 +85,17 @@ export const api = {
     }),
 
   getMeta: () => requestJson<ServerMetaDto>("/api/v1/meta"),
+
+  getSettings: async () =>
+    (await requestJson<{ ok: true; settings: WebUiSettingsDto }>("/api/v1/settings")).settings,
+
+  updateSettings: async (patch: Partial<WebUiSettingsDto>) =>
+    (
+      await requestJson<{ ok: true; settings: WebUiSettingsDto }>("/api/v1/settings", {
+        method: "PUT",
+        body: JSON.stringify(patch),
+      })
+    ).settings,
 
   getTemplates: async () =>
     (await requestJson<{ ok: true; templates: ProjectTemplateDto[] }>("/api/v1/templates"))
@@ -212,6 +224,15 @@ export const api = {
       method: "POST",
     }),
 
+  resetCrashLoop: (kind: ProjectKind, name: string, restart = true) =>
+    requestJson<{ ok: true }>(
+      `/api/v1/projects/${kind}/${encodeURIComponent(name)}/reset-crash-loop`,
+      {
+        method: "POST",
+        body: JSON.stringify({ restart }),
+      },
+    ),
+
   deleteProject: (kind: ProjectKind, name: string) =>
     requestJson<{ ok: true }>(`/api/v1/projects/${kind}/${encodeURIComponent(name)}`, {
       method: "DELETE",
@@ -291,6 +312,21 @@ export const api = {
         `/api/v1/plugins/market${qs ? `?${qs}` : ""}`,
       )
     ).catalog
+  },
+
+  getPluginMarketWithMeta: async (opts?: {
+    runtime?: "typescript" | "rust" | "all"
+    q?: string
+  }) => {
+    const params = new URLSearchParams()
+    if (opts?.runtime && opts.runtime !== "all") params.set("runtime", opts.runtime)
+    if (opts?.q?.trim()) params.set("q", opts.q.trim())
+    const qs = params.toString()
+    return requestJson<{
+      ok: true
+      catalog: PluginMarketCatalogItemDto[]
+      remoteRegistryWarning?: string
+    }>(`/api/v1/plugins/market${qs ? `?${qs}` : ""}`)
   },
 
   installGitPlugin: (payload: { repoUrl: string; name?: string; branch?: string }) =>

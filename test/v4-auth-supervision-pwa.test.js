@@ -185,7 +185,7 @@ test("trust_proxy gates Secure cookie flag and public_url allows WebSocket Origi
   }
 })
 
-test("GET /manifest.webmanifest serves valid PWA manifest with inline SVG icon", async () => {
+test("GET /manifest.webmanifest, /icon-192.png, /icon-512.png, and /sw.js satisfy PWA installability", async () => {
   const root = await createTempWorkspace()
   const srv = await startWebUiServer({
     workspaceRoot: root,
@@ -199,8 +199,37 @@ test("GET /manifest.webmanifest serves valid PWA manifest with inline SVG icon",
     const manifest = await res.json()
     assert.equal(manifest.name, "Philia WebUI")
     assert.equal(manifest.display, "standalone")
-    assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 1)
-    assert.ok(String(manifest.icons[0].src).startsWith("data:image/svg+xml"))
+    assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 2)
+    assert.ok(manifest.icons.some(i => i.src === "/icon-192.png" && i.type === "image/png"))
+    assert.ok(manifest.icons.some(i => i.src === "/icon-512.png" && i.type === "image/png"))
+
+    // Verify 192x192 PNG binary header & IHDR dimensions
+    const png192Res = await fetch(`${srv.url}/icon-192.png`)
+    assert.equal(png192Res.status, 200)
+    assert.equal(png192Res.headers.get("content-type"), "image/png")
+    const buf192 = Buffer.from(await png192Res.arrayBuffer())
+    assert.deepEqual(
+      buf192.subarray(0, 8),
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      "icon-192.png must start with valid PNG magic bytes",
+    )
+    assert.equal(buf192.subarray(12, 16).toString("ascii"), "IHDR")
+    assert.equal(buf192.readUInt32BE(16), 192, "icon-192.png width must be 192")
+    assert.equal(buf192.readUInt32BE(20), 192, "icon-192.png height must be 192")
+
+    // Verify 512x512 PNG dimensions
+    const png512Res = await fetch(`${srv.url}/icon-512.png`)
+    assert.equal(png512Res.status, 200)
+    const buf512 = Buffer.from(await png512Res.arrayBuffer())
+    assert.equal(buf512.readUInt32BE(16), 512)
+    assert.equal(buf512.readUInt32BE(20), 512)
+
+    // Verify Service Worker endpoint
+    const swRes = await fetch(`${srv.url}/sw.js`)
+    assert.equal(swRes.status, 200)
+    assert.ok((swRes.headers.get("content-type") ?? "").includes("javascript"))
+    const swText = await swRes.text()
+    assert.ok(swText.includes('addEventListener("fetch"'))
   } finally {
     await srv.close()
     await fs.rm(root, { recursive: true, force: true })
@@ -250,8 +279,22 @@ test("crash auto-restart supervision backs off and trips circuit breaker after 5
     // 6th disconnect within 120s must trip the crash-loop circuit breaker & fire webhook
     rec.transientState = undefined
     srv.coordinator.handleUnexpectedDisconnect(rec)
-    assert.equal(rec.transientState, "ERROR")
+    assert.equal(rec.transientState, "CRASH_LOOP")
     assert.ok((rec.lastError ?? "").includes("熔断"))
+
+    // Reset crash loop via HTTP endpoint without immediate restart
+    const resetRes = await fetch(`${srv.url}/api/v1/projects/app/flaky/reset-crash-loop`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer supervision-token-1234",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ restart: false }),
+    })
+    assert.equal(resetRes.status, 200)
+    assert.equal(rec.restartAttempts.length, 0)
+    assert.equal(rec.transientState, undefined)
+    assert.equal(rec.lastError, undefined)
 
     await new Promise(r => setTimeout(r, 150))
     assert.ok(webhooks.length >= 1, "expected crash-loop alert webhook POST")
@@ -310,6 +353,8 @@ test("plugin market merges remote registry catalog and filters by runtime and ke
     assert.ok(names.includes("Yunzai-Philia-Plugin"))
     assert.ok(names.includes("Philia-App-Template"))
     assert.ok(names.includes("philia-rs-app-template"))
+    assert.ok(names.includes("Philia-WebUI"))
+    assert.ok(names.includes("ai-chat-plugin"))
     assert.ok(names.includes("Philia-Custom-Bridge"))
 
     const rustRes = await (
@@ -326,6 +371,104 @@ test("plugin market merges remote registry catalog and filters by runtime and ke
   } finally {
     await srv.close()
     await new Promise(resolve => regServer.close(resolve))
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test("GET/PUT /api/v1/settings persists to config.yml and hot-updates auth and coordinator", async () => {
+  const root = await createTempWorkspace()
+  const configPath = Path.join(root, "Project", "WebUI", "config.yml")
+  const srv = await startWebUiServer({
+    workspaceRoot: root,
+    port: 0,
+    token: "settings-token-1234",
+    configPath,
+    sessionTtlHours: 72,
+  })
+  try {
+    const authHeaders = {
+      Authorization: "Bearer settings-token-1234",
+      "Content-Type": "application/json",
+    }
+    const getRes = await (
+      await fetch(`${srv.url}/api/v1/settings`, { headers: authHeaders })
+    ).json()
+    assert.equal(getRes.ok, true)
+    assert.equal(getRes.settings.session_ttl_hours, 72)
+    assert.equal(getRes.settings.trust_proxy, false)
+    assert.equal(getRes.settings.auto_restart, false)
+
+    const putRes = await (
+      await fetch(`${srv.url}/api/v1/settings`, {
+        method: "PUT",
+        headers: authHeaders,
+        body: JSON.stringify({
+          trust_proxy: true,
+          public_url: "https://webui.example.com",
+          auto_restart: true,
+          alert_webhook_url: "https://hooks.example.com/philia",
+          plugin_registry_url: "https://registry.example.com/index.json",
+          session_ttl_hours: 24,
+        }),
+      })
+    ).json()
+    assert.equal(putRes.ok, true)
+    assert.equal(putRes.settings.trust_proxy, true)
+    assert.equal(putRes.settings.public_url, "https://webui.example.com")
+    assert.equal(putRes.settings.auto_restart, true)
+    assert.equal(putRes.settings.alert_webhook_url, "https://hooks.example.com/philia")
+    assert.equal(putRes.settings.plugin_registry_url, "https://registry.example.com/index.json")
+    assert.equal(putRes.settings.session_ttl_hours, 24)
+
+    // Verify in-memory hot-update
+    assert.equal(srv.auth.config.trust_proxy, true)
+    assert.equal(srv.auth.config.session_ttl_hours, 24)
+    assert.equal(srv.coordinator.autoRestart, true)
+    assert.equal(srv.coordinator.alertWebhookUrl, "https://hooks.example.com/philia")
+    assert.equal(srv.coordinator.pluginRegistryUrl, "https://registry.example.com/index.json")
+
+    // Verify YAML persistence on disk
+    const rawYaml = await fs.readFile(configPath, "utf8")
+    assert.ok(rawYaml.includes("session_ttl_hours: 24"))
+    assert.ok(rawYaml.includes("trust_proxy: true"))
+    assert.ok(rawYaml.includes("auto_restart: true"))
+    assert.ok(rawYaml.includes("public_url: https://webui.example.com"))
+  } finally {
+    await srv.close()
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test("plugin market surfaces remoteRegistryWarning when remote registry fails", async () => {
+  const root = await createTempWorkspace()
+  const badServer = http.createServer((_req, res) => {
+    res.writeHead(502, { "Content-Type": "text/plain" })
+    res.end("bad gateway")
+  })
+  await new Promise(resolve => badServer.listen(0, "127.0.0.1", resolve))
+  const badPort = badServer.address().port
+
+  const srv = await startWebUiServer({
+    workspaceRoot: root,
+    port: 0,
+    token: "warn-token-1234",
+    pluginRegistryUrl: `http://127.0.0.1:${badPort}/broken.json`,
+  })
+  try {
+    const res = await (
+      await fetch(`${srv.url}/api/v1/plugins/market`, {
+        headers: { Authorization: "Bearer warn-token-1234" },
+      })
+    ).json()
+    assert.equal(res.ok, true)
+    assert.ok(Array.isArray(res.catalog) && res.catalog.length >= 4)
+    assert.ok(
+      typeof res.remoteRegistryWarning === "string" && res.remoteRegistryWarning.includes("502"),
+      "expected HTTP 502 warning message",
+    )
+  } finally {
+    await srv.close()
+    await new Promise(resolve => badServer.close(resolve))
     await fs.rm(root, { recursive: true, force: true })
   }
 })

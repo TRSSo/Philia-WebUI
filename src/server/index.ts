@@ -17,6 +17,7 @@ import type {
 } from "../shared/types.js"
 import { AuthController } from "./auth.js"
 import { WorkspaceCoordinator } from "./coordinator.js"
+import { generatePwaIconPng, SERVICE_WORKER_JS } from "./pwa-assets.js"
 import { resolveConfinedPath } from "./yaml-store.js"
 
 export interface StartWebUiOptions {
@@ -32,6 +33,7 @@ export interface StartWebUiOptions {
   autoRestart?: boolean
   alertWebhookUrl?: string
   pluginRegistryUrl?: string
+  sessionTtlHours?: number
   restartBaseDelayMs?: number
 }
 
@@ -63,6 +65,9 @@ const MIME_MAP: Record<string, string> = {
 const PWA_ICON_SVG =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E%3Crect width='192' height='192' rx='40' fill='%234f46e5'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' font-family='system-ui,sans-serif' font-size='108' font-weight='700' fill='%23ffffff'%3EP%3C/text%3E%3C/svg%3E"
 
+const PWA_ICON_192_PNG = generatePwaIconPng(192)
+const PWA_ICON_512_PNG = generatePwaIconPng(512)
+
 function parseKindParam(raw: string): ProjectKind {
   const lower = raw.toLowerCase()
   if (lower !== "impl" && lower !== "app") throw Error(`无效的项目端类型: ${raw}`)
@@ -84,6 +89,7 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     autoRestart: opts.autoRestart,
     alertWebhookUrl: opts.alertWebhookUrl,
     pluginRegistryUrl: opts.pluginRegistryUrl,
+    sessionTtlHours: opts.sessionTtlHours,
   })
   const serverCfg = await auth.init()
 
@@ -102,6 +108,42 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     return c.json({ ok: false, error: err.message || "Internal Server Error" }, 400)
   })
 
+  // PWA PNG icons & Service Worker
+  app.get(
+    "/icon-192.png",
+    _c =>
+      new Response(new Uint8Array(PWA_ICON_192_PNG), {
+        status: 200,
+        headers: {
+          "Content-Type": "image/png",
+          "Cache-Control": "public, max-age=86400",
+        },
+      }),
+  )
+  app.get(
+    "/icon-512.png",
+    _c =>
+      new Response(new Uint8Array(PWA_ICON_512_PNG), {
+        status: 200,
+        headers: {
+          "Content-Type": "image/png",
+          "Cache-Control": "public, max-age=86400",
+        },
+      }),
+  )
+  app.get(
+    "/sw.js",
+    _c =>
+      new Response(SERVICE_WORKER_JS, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/javascript; charset=utf-8",
+          "Cache-Control": "no-cache",
+          "Service-Worker-Allowed": "/",
+        },
+      }),
+  )
+
   // PWA Web App Manifest
   app.get("/manifest.webmanifest", _c => {
     const manifest = {
@@ -115,6 +157,18 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
       background_color: "#09090b",
       theme_color: "#4f46e5",
       icons: [
+        {
+          src: "/icon-192.png",
+          sizes: "192x192",
+          type: "image/png",
+          purpose: "any maskable",
+        },
+        {
+          src: "/icon-512.png",
+          sizes: "512x512",
+          type: "image/png",
+          purpose: "any maskable",
+        },
         {
           src: PWA_ICON_SVG,
           sizes: "192x192",
@@ -230,6 +284,26 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     }),
   )
 
+  app.get("/api/v1/settings", c => c.json({ ok: true, settings: auth.getSettings() }))
+
+  app.put("/api/v1/settings", async c => {
+    const body = await c.req.json<{
+      trust_proxy?: boolean
+      public_url?: string | null
+      auto_restart?: boolean
+      alert_webhook_url?: string | null
+      plugin_registry_url?: string | null
+      session_ttl_hours?: number
+    }>()
+    const settings = await auth.updateSettings(body)
+    coordinator.updateSettings({
+      autoRestart: settings.auto_restart,
+      alertWebhookUrl: settings.alert_webhook_url,
+      pluginRegistryUrl: settings.plugin_registry_url,
+    })
+    return c.json({ ok: true, settings })
+  })
+
   app.get("/api/v1/templates", async c => {
     const templates = await coordinator.listTemplates()
     return c.json({ ok: true, templates })
@@ -342,6 +416,14 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     return c.json({ ok: true })
   })
 
+  app.post("/api/v1/projects/:kind/:name/reset-crash-loop", async c => {
+    const kind = parseKindParam(c.req.param("kind"))
+    const body = await c.req.json<{ restart?: boolean }>().catch(() => ({ restart: true }))
+    const shouldRestart = body.restart !== false
+    await coordinator.resetCrashLoop(kind, c.req.param("name"), shouldRestart)
+    return c.json({ ok: true })
+  })
+
   app.delete("/api/v1/projects/:kind/:name", async c => {
     const kind = parseKindParam(c.req.param("kind"))
     await coordinator.deleteProject(kind, c.req.param("name"))
@@ -428,7 +510,13 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
       runtimeParam === "typescript" || runtimeParam === "rust" ? runtimeParam : undefined
     const q = c.req.query("q")?.trim() || undefined
     const catalog = await coordinator.listPluginMarket({ runtime, q })
-    return c.json({ ok: true, catalog })
+    return c.json({
+      ok: true,
+      catalog,
+      ...(coordinator.lastRemoteRegistryWarning
+        ? { remoteRegistryWarning: coordinator.lastRemoteRegistryWarning }
+        : {}),
+    })
   })
 
   app.post("/api/v1/plugins/install-git", async c => {
