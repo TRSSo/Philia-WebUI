@@ -1,6 +1,9 @@
 import type {
+  AuditLogEntryDto,
+  AuthRole,
   LogFileCategoryDto,
   LoggerEventDto,
+  MetricsHistoryPointDto,
   NoticeDto,
   PluginMarketCatalogItemDto,
   PluginSummaryDto,
@@ -68,9 +71,14 @@ export interface ServerMetaDto {
 }
 
 export const api = {
-  getSession: () => requestJson<{ ok: true; authenticated: boolean }>("/api/v1/auth/session"),
+  getSession: () =>
+    requestJson<{ ok: true; authenticated: boolean; role: AuthRole | null }>(
+      "/api/v1/auth/session",
+    ),
+  getAuthStatus: () =>
+    requestJson<{ ok: true; authenticated: boolean; role: AuthRole | null }>("/api/v1/auth/status"),
   login: (token: string) =>
-    requestJson<{ ok: true; authenticated: boolean }>("/api/v1/auth/login", {
+    requestJson<{ ok: true; authenticated: boolean; role: AuthRole }>("/api/v1/auth/login", {
       method: "POST",
       body: JSON.stringify({ token }),
     }),
@@ -83,6 +91,9 @@ export const api = {
       method: "POST",
       body: JSON.stringify(newToken ? { newToken } : {}),
     }),
+  getAuditLogs: async (limit = 200) =>
+    (await requestJson<{ ok: true; entries: AuditLogEntryDto[] }>(`/api/v1/audit?limit=${limit}`))
+      .entries,
 
   getMeta: () => requestJson<ServerMetaDto>("/api/v1/meta"),
 
@@ -143,6 +154,13 @@ export const api = {
       )
     ).metrics,
 
+  getProjectMetricsHistory: async (kind: ProjectKind, name: string, window: "15m" | "1h" = "1h") =>
+    (
+      await requestJson<{ ok: true; window: "15m" | "1h"; history: MetricsHistoryPointDto[] }>(
+        `/api/v1/projects/${kind}/${encodeURIComponent(name)}/metrics/history?window=${window}`,
+      )
+    ).history,
+
   getProjectSubPlugins: async (kind: ProjectKind, name: string) =>
     (
       await requestJson<{ ok: true; subPlugins: SubPluginInfoDto[] }>(
@@ -194,6 +212,18 @@ export const api = {
     }>(`/api/v1/projects/${kind}/${encodeURIComponent(name)}/config/validate`, {
       method: "POST",
       body: JSON.stringify({ typeName, config }),
+    }),
+
+  probeConfigEndpoint: (kind: ProjectKind, name: string, targetUrl: string, timeoutMs?: number) =>
+    requestJson<{
+      ok: true
+      reachable: boolean
+      status?: number
+      latencyMs: number
+      error?: string
+    }>(`/api/v1/projects/${kind}/${encodeURIComponent(name)}/config/probe`, {
+      method: "POST",
+      body: JSON.stringify({ targetUrl, ...(timeoutMs ? { timeoutMs } : {}) }),
     }),
 
   saveProjectConfig: (
@@ -340,14 +370,40 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  updateGitPlugin: (name: string) =>
+  checkPluginUpdate: (name: string) =>
     requestJson<{
       ok: true
       branch?: string
+      localCommit?: string
+      remoteCommit?: string
+      updateAvailable: boolean
+      dirty: boolean
+    }>(`/api/v1/plugins/${encodeURIComponent(name)}/check-update`, {
+      method: "POST",
+    }),
+
+  updateGitPlugin: (name: string, opts?: { resetToRemote?: boolean; build?: boolean }) =>
+    requestJson<{
+      ok: true
+      prevCommit?: string
+      branch?: string
       commit?: string
+      resetPerformed?: boolean
+      built?: boolean
       plugins: PluginSummaryDto[]
     }>(`/api/v1/plugins/${encodeURIComponent(name)}/update-git`, {
       method: "POST",
+      body: JSON.stringify(opts ?? {}),
+    }),
+
+  uninstallPlugin: (name: string, force = false) =>
+    requestJson<{
+      ok: true
+      removed: string
+      referencingProjects: string[]
+      plugins: PluginSummaryDto[]
+    }>(`/api/v1/plugins/${encodeURIComponent(name)}${force ? "?force=true" : ""}`, {
+      method: "DELETE",
     }),
 
   scaffoldPlugin: async (name: string, runtime: "typescript" | "rust") =>

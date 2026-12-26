@@ -10,6 +10,8 @@ import {
   Plus,
   Puzzle,
   RefreshCw,
+  SearchCheck,
+  Trash2,
 } from "lucide-react"
 import { useEffect, useState } from "react"
 import { api } from "./api.js"
@@ -19,6 +21,8 @@ import { useUiStore } from "./ui-store.js"
 export function PluginManagerView() {
   const queryClient = useQueryClient()
   const projects = useUiStore(s => s.projects)
+  const role = useUiStore(s => s.role)
+  const isAdmin = role !== "viewer"
   const openCreateModal = useUiStore(s => s.openCreateModal)
   const pushToast = useUiStore(s => s.pushToast)
 
@@ -29,6 +33,13 @@ export function PluginManagerView() {
   const [marketRuntime, setMarketRuntime] = useState<"all" | "typescript" | "rust">("all")
   const [marketQueryText, setMarketQueryText] = useState("")
   const [installingId, setInstallingId] = useState<string | null>(null)
+  const [updatingPlugin, setUpdatingPlugin] = useState<string | null>(null)
+  const [buildingPlugin, setBuildingPlugin] = useState<string | null>(null)
+  const [uninstallingPlugin, setUninstallingPlugin] = useState<string | null>(null)
+  const [checkingPlugin, setCheckingPlugin] = useState<string | null>(null)
+  const [updateStatusMap, setUpdateStatusMap] = useState<
+    Record<string, { updateAvailable: boolean; remoteCommit?: string; dirty: boolean }>
+  >({})
 
   const runningApps = projects.filter(
     p => p.kind === "app" && (p.state === "RUNNING_CLEAN" || p.state === "RUNNING_DIRTY"),
@@ -96,19 +107,74 @@ export function PluginManagerView() {
     },
   })
 
-  const updateGitMutation = useMutation({
-    mutationFn: (name: string) => api.updateGitPlugin(name),
+  const checkUpdateMutation = useMutation({
+    mutationFn: (name: string) => api.checkPluginUpdate(name),
+    onMutate: name => setCheckingPlugin(name),
+    onSettled: () => setCheckingPlugin(null),
     onSuccess: (res, name) => {
+      setUpdateStatusMap(prev => ({
+        ...prev,
+        [name]: {
+          updateAvailable: res.updateAvailable,
+          remoteCommit: res.remoteCommit,
+          dirty: res.dirty,
+        },
+      }))
+      pushToast({
+        tone: res.updateAvailable ? "info" : "success",
+        title: res.updateAvailable
+          ? `插件 ${name} 有可用更新 (${res.remoteCommit})`
+          : `插件 ${name} 已是最新提交`,
+        detail: res.dirty ? "检测到工作区存在未提交的本地修改" : undefined,
+      })
+    },
+    onError: err => {
+      pushToast({ tone: "error", title: "检查更新失败", detail: (err as Error).message })
+    },
+  })
+
+  const updateGitMutation = useMutation({
+    mutationFn: (payload: { name: string; resetToRemote?: boolean }) =>
+      api.updateGitPlugin(payload.name, { resetToRemote: payload.resetToRemote }),
+    onMutate: payload => setUpdatingPlugin(payload.name),
+    onSettled: () => setUpdatingPlugin(null),
+    onSuccess: (res, payload) => {
       queryClient.setQueryData(["plugins"], res.plugins)
       queryClient.invalidateQueries({ queryKey: ["templates"] })
+      setUpdateStatusMap(prev => {
+        const next = { ...prev }
+        delete next[payload.name]
+        return next
+      })
       pushToast({
         tone: "success",
-        title: `插件 ${name} 已拉取最新提交`,
-        detail: res.commit ? `${res.branch ?? "HEAD"} @ ${res.commit}` : undefined,
+        title: `插件 ${payload.name} 已更新`,
+        detail: res.commit
+          ? `${res.branch ?? "HEAD"} @ ${res.commit}${res.resetPerformed ? " (已重置到远端)" : ""}`
+          : undefined,
       })
     },
     onError: err => {
       pushToast({ tone: "error", title: "更新 Git 插件失败", detail: (err as Error).message })
+    },
+  })
+
+  const uninstallMutation = useMutation({
+    mutationFn: (payload: { name: string; force?: boolean }) =>
+      api.uninstallPlugin(payload.name, payload.force),
+    onMutate: payload => setUninstallingPlugin(payload.name),
+    onSettled: () => setUninstallingPlugin(null),
+    onSuccess: (res, payload) => {
+      queryClient.setQueryData(["plugins"], res.plugins)
+      queryClient.invalidateQueries({ queryKey: ["plugin-market"] })
+      queryClient.invalidateQueries({ queryKey: ["templates"] })
+      pushToast({
+        tone: "success",
+        title: `已卸载插件 ${payload.name}`,
+      })
+    },
+    onError: err => {
+      pushToast({ tone: "error", title: "卸载插件失败", detail: (err as Error).message })
     },
   })
 
@@ -166,6 +232,8 @@ export function PluginManagerView() {
 
   const buildMutation = useMutation({
     mutationFn: (name: string) => api.buildPlugin(name),
+    onMutate: name => setBuildingPlugin(name),
+    onSettled: () => setBuildingPlugin(null),
     onSuccess: list => {
       queryClient.setQueryData(["plugins"], list)
       queryClient.invalidateQueries({ queryKey: ["templates"] })
@@ -451,76 +519,113 @@ export function PluginManagerView() {
         </Card>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-          {plugins.map(plugin => (
-            <Card key={plugin.name} className="p-4 flex flex-col justify-between gap-4">
-              <div className="space-y-2">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="text-sm font-semibold">{plugin.name}</div>
-                    <div className="text-[11px] font-mono text-zinc-400">
-                      {plugin.sourceDir}/{plugin.name}
+          {plugins.map(plugin => {
+            const updateInfo = updateStatusMap[plugin.name]
+            const isUpdating = updatingPlugin === plugin.name
+            const isBuilding = buildingPlugin === plugin.name
+            const isUninstalling = uninstallingPlugin === plugin.name
+            const isChecking = checkingPlugin === plugin.name
+            return (
+              <Card key={plugin.name} className="p-4 flex flex-col justify-between gap-4">
+                <div className="space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-semibold">{plugin.name}</div>
+                      <div className="text-[11px] font-mono text-zinc-400">
+                        {plugin.sourceDir}/{plugin.name}
+                      </div>
                     </div>
+                    <RuntimeBadge runtime={plugin.runtime} />
                   </div>
-                  <RuntimeBadge runtime={plugin.runtime} />
+
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    {plugin.description || "Philia 模块化插件包"}
+                  </p>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {plugin.kinds.map(k => (
+                      <Badge key={k} tone="indigo">
+                        支持 {k === "impl" ? "Impl 实现端" : "App 应用端"}
+                      </Badge>
+                    ))}
+                    {plugin.built ? (
+                      <Badge tone="emerald">构建产物就绪</Badge>
+                    ) : (
+                      <Badge tone="amber">尚未编译</Badge>
+                    )}
+                    {plugin.gitBranch && (
+                      <Badge tone="neutral">
+                        <GitBranch className="w-3 h-3" />
+                        {plugin.gitBranch}
+                        {plugin.gitCommit ? `@${plugin.gitCommit}` : ""}
+                      </Badge>
+                    )}
+                    {updateInfo?.updateAvailable && (
+                      <Badge tone="amber">有可用更新 ({updateInfo.remoteCommit})</Badge>
+                    )}
+                    {updateInfo?.dirty && <Badge tone="rose">本地已修改</Badge>}
+                  </div>
                 </div>
 
-                <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                  {plugin.description || "Philia 模块化插件包"}
-                </p>
-
-                <div className="flex flex-wrap gap-1.5">
-                  {plugin.kinds.map(k => (
-                    <Badge key={k} tone="indigo">
-                      支持 {k === "impl" ? "Impl 实现端" : "App 应用端"}
-                    </Badge>
-                  ))}
-                  {plugin.built ? (
-                    <Badge tone="emerald">构建产物就绪</Badge>
-                  ) : (
-                    <Badge tone="amber">尚未编译</Badge>
-                  )}
-                  {plugin.gitBranch && (
-                    <Badge tone="neutral">
-                      <GitBranch className="w-3 h-3" />
-                      {plugin.gitBranch}
-                      {plugin.gitCommit ? `@${plugin.gitCommit}` : ""}
-                    </Badge>
-                  )}
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-800">
-                {plugin.gitRemoteUrl && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    loading={updateGitMutation.isPending}
-                    onClick={() => updateGitMutation.mutate(plugin.name)}
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    拉取更新
-                  </Button>
+                {isAdmin && (
+                  <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-800">
+                    {plugin.gitRemoteUrl && (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          loading={isChecking}
+                          onClick={() => checkUpdateMutation.mutate(plugin.name)}
+                        >
+                          <SearchCheck className="w-3.5 h-3.5" />
+                          检查更新
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant={updateInfo?.updateAvailable ? "warning" : "outline"}
+                          loading={isUpdating}
+                          onClick={() => updateGitMutation.mutate({ name: plugin.name })}
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          拉取更新
+                        </Button>
+                      </>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      loading={isBuilding}
+                      onClick={() => buildMutation.mutate(plugin.name)}
+                    >
+                      <Hammer className="w-3.5 h-3.5" />
+                      编译构建
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      loading={isUninstalling}
+                      title="卸载插件"
+                      onClick={() => {
+                        if (window.confirm(`确认卸载插件 ${plugin.name} 并删除其目录？`)) {
+                          uninstallMutation.mutate({ name: plugin.name, force: false })
+                        }
+                      }}
+                    >
+                      <Trash2 className="w-3.5 h-3.5 text-rose-500" />
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={() => openCreateModal(plugin.kinds[0] ?? "app", plugin.name)}
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      新建实例
+                    </Button>
+                  </div>
                 )}
-                <Button
-                  size="sm"
-                  variant="outline"
-                  loading={buildMutation.isPending}
-                  onClick={() => buildMutation.mutate(plugin.name)}
-                >
-                  <Hammer className="w-3.5 h-3.5" />
-                  编译构建
-                </Button>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  onClick={() => openCreateModal(plugin.kinds[0] ?? "app", plugin.name)}
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  新建实例
-                </Button>
-              </div>
-            </Card>
-          ))}
+              </Card>
+            )
+          })}
         </div>
       )}
     </div>

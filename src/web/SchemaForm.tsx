@@ -1,13 +1,32 @@
-import { Eye, EyeOff, Lock, Plus, X } from "lucide-react"
+import {
+  Activity,
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ChevronDown,
+  ChevronRight,
+  Code2,
+  Copy,
+  Eye,
+  EyeOff,
+  Lock,
+  Plus,
+  Trash2,
+  X,
+} from "lucide-react"
 import { useMemo, useState } from "react"
 import {
   type ActiveFieldLock,
+  buildDefaultFromSchema,
+  clearSecretMasks,
   collectActiveLocks,
   deleteBySegments,
+  detectUnsupportedComplexSchema,
   formatSocketCustomItem,
   getBySegments,
   joinPointer,
   normalizeConfigWithSchema,
+  type PhiliaFieldAction,
   type PhiliaJsonSchema,
   type PhiliaOptionItem,
   resolveEffectiveFieldSchema,
@@ -23,6 +42,8 @@ export interface SchemaFormProps {
   errors?: Array<{ path: string; message: string }>
   isCreate?: boolean
   onChange: (nextConfig: Record<string, any>) => void
+  onJumpToYaml?: () => void
+  onAction?: (action: PhiliaFieldAction, targetValue: string) => void | Promise<void>
 }
 
 function inferOptions(
@@ -67,13 +88,31 @@ function inferOptions(
   return [...map.values()]
 }
 
+function isObjectItemSchema(items: PhiliaJsonSchema | undefined): items is PhiliaJsonSchema {
+  if (!items || typeof items !== "object") return false
+  return items.type === "object" || Boolean(items.properties)
+}
+
+function isKvMapSchema(node: PhiliaJsonSchema): boolean {
+  if (node.properties && Object.keys(node.properties).length > 0) return false
+  if (node.type !== "object" && node["x-philia"]?.widget !== "kv-map") return false
+  return (
+    node.additionalProperties === true ||
+    (typeof node.additionalProperties === "object" && node.additionalProperties !== null)
+  )
+}
+
 function inferWidget(node: PhiliaJsonSchema, options: PhiliaOptionItem[]): string {
   const ext = node["x-philia"]
   if (ext?.widget) return ext.widget
   if (ext?.secret || node.format === "password") return "password"
   if (node.type === "boolean") return "checkbox"
   if (node.type === "integer" || node.type === "number") return "number"
-  if (node.type === "array") return options.length || ext?.source ? "multiselect" : "tags"
+  if (node.type === "array") {
+    if (isObjectItemSchema(node.items)) return "object-list"
+    return options.length || ext?.source ? "multiselect" : "tags"
+  }
+  if (isKvMapSchema(node)) return "kv-map"
   if (node.type === "object" || node.properties) return "object"
   if (options.length > 0) return "select"
   return "text"
@@ -86,6 +125,8 @@ export function SchemaForm({
   errors = [],
   isCreate = false,
   onChange,
+  onJumpToYaml,
+  onAction,
 }: SchemaFormProps) {
   const locks = useMemo(() => collectActiveLocks(schema, value), [schema, value])
   const errorMap = useMemo(() => {
@@ -170,6 +211,8 @@ export function SchemaForm({
                 locks={locks}
                 errorMap={errorMap}
                 onUpdate={updateField}
+                onJumpToYaml={onJumpToYaml}
+                onAction={onAction}
               />
             ))}
           </div>
@@ -190,6 +233,8 @@ function SchemaFieldNode({
   locks,
   errorMap,
   onUpdate,
+  onJumpToYaml,
+  onAction,
 }: {
   fieldKey: string
   segments: string[]
@@ -201,9 +246,17 @@ function SchemaFieldNode({
   locks: Map<string, ActiveFieldLock>
   errorMap: Map<string, string[]>
   onUpdate: (segs: string[], val: unknown) => void
+  onJumpToYaml?: () => void
+  onAction?: (action: PhiliaFieldAction, targetValue: string) => void | Promise<void>
 }) {
   const [showSecret, setShowSecret] = useState(false)
   const [tagDraft, setTagDraft] = useState("")
+  const [collapsedItems, setCollapsedItems] = useState<Record<number, boolean>>({})
+  const [newMapKey, setNewMapKey] = useState("")
+  const [mapKeyError, setMapKeyError] = useState<string | null>(null)
+  const [renamingKey, setRenamingKey] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState("")
+  const [runningActionId, setRunningActionId] = useState<string | null>(null)
 
   const ext = node["x-philia"]
   const pointer = joinPointer(segments)
@@ -215,6 +268,394 @@ function SchemaFieldNode({
   const label = ext?.title ?? node.title ?? fieldKey
   const description = ext?.description ?? node.description
   const fieldErrors = errorMap.get(pointer) ?? []
+  const complexReason = detectUnsupportedComplexSchema(node)
+
+  const renderActions = () => {
+    if (!ext?.actions?.length || !onAction) return null
+    return (
+      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+        {ext.actions.map(action => {
+          const targetVal = action.targetField
+            ? String(getBySegments(rootData, action.targetField.split("/").filter(Boolean)) ?? "")
+            : String(currentVal ?? "")
+          return (
+            <Button
+              key={action.id}
+              size="xs"
+              variant="outline"
+              loading={runningActionId === action.id}
+              disabled={!targetVal.trim()}
+              onClick={async () => {
+                setRunningActionId(action.id)
+                try {
+                  await onAction(action, targetVal)
+                } finally {
+                  setRunningActionId(null)
+                }
+              }}
+            >
+              <Activity className="w-3 h-3" />
+              {action.label}
+            </Button>
+          )
+        })}
+      </div>
+    )
+  }
+
+  if (complexReason) {
+    return (
+      <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-medium text-amber-800 dark:text-amber-200">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+            <span>{label}</span>
+            <Badge tone="amber">{complexReason}</Badge>
+          </div>
+          {onJumpToYaml && (
+            <Button size="xs" variant="outline" onClick={onJumpToYaml}>
+              <Code2 className="w-3 h-3" />
+              跳转 YAML 编辑
+            </Button>
+          )}
+        </div>
+        <p className="text-xs text-amber-700/90 dark:text-amber-300/80">
+          该字段包含复杂 JSON Schema 结构，请切换至 YAML 源码编辑器进行精确维护。
+        </p>
+      </div>
+    )
+  }
+
+  if (widget === "object-list" && isObjectItemSchema(node.items)) {
+    const itemSchema = node.items
+    const itemsArr = Array.isArray(currentVal) ? currentVal : []
+    const itemReqSet = new Set(itemSchema.required ?? [])
+
+    const commitList = (nextArr: any[]) => onUpdate(segments, nextArr)
+
+    return (
+      <div className="rounded-lg border border-zinc-200/90 dark:border-zinc-800/90 bg-white/80 dark:bg-zinc-950/40 p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-sm font-medium text-zinc-800 dark:text-zinc-200 flex items-center gap-1.5">
+              <span>{label}</span>
+              <Badge tone="indigo">{itemsArr.length} 项</Badge>
+            </div>
+            {description && (
+              <div className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">{description}</div>
+            )}
+          </div>
+          {!isReadonly && (
+            <Button
+              size="xs"
+              variant="secondary"
+              onClick={() => {
+                const defaultItem = buildDefaultFromSchema(itemSchema)
+                commitList([...itemsArr, defaultItem])
+              }}
+            >
+              <Plus className="w-3.5 h-3.5" />
+              添加条目
+            </Button>
+          )}
+        </div>
+
+        {itemsArr.length === 0 ? (
+          <div className="rounded-md border border-dashed border-zinc-300 dark:border-zinc-700 py-4 text-center text-xs text-zinc-400">
+            暂无对象条目，点击右上角「添加条目」按 Schema 默认值新建
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {itemsArr.map((itemObj, idx) => {
+              const collapsed = Boolean(collapsedItems[idx])
+              const itemTitle =
+                typeof itemObj === "object" && itemObj !== null
+                  ? String(itemObj.name ?? itemObj.id ?? itemObj.label ?? `条目 #${idx + 1}`)
+                  : `条目 #${idx + 1}`
+              const itemProps = Object.entries(itemSchema.properties ?? {})
+                .map(([k, child]) => ({
+                  key: k,
+                  eff: resolveEffectiveFieldSchema(child, rootData, [...segments, String(idx)]),
+                  required: itemReqSet.has(k),
+                  order: child["x-philia"]?.order ?? 100,
+                }))
+                .filter(
+                  (
+                    it,
+                  ): it is {
+                    key: string
+                    eff: PhiliaJsonSchema
+                    required: boolean
+                    order: number
+                  } => Boolean(it.eff && it.eff["x-philia"]?.widget !== "hidden"),
+                )
+                .sort((a, b) => a.order - b.order)
+
+              return (
+                <div
+                  key={`${pointer}-${idx}`}
+                  className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 overflow-hidden"
+                >
+                  <div className="flex items-center justify-between gap-2 px-3 py-2 bg-zinc-100/70 dark:bg-zinc-900 border-b border-zinc-200/80 dark:border-zinc-800">
+                    <button
+                      type="button"
+                      onClick={() => setCollapsedItems(prev => ({ ...prev, [idx]: !prev[idx] }))}
+                      className="flex items-center gap-1.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 cursor-pointer"
+                    >
+                      {collapsed ? (
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      )}
+                      <span>{itemTitle}</span>
+                      <span className="font-mono text-[10px] text-zinc-400">[{idx}]</span>
+                    </button>
+
+                    {!isReadonly && (
+                      <div className="flex items-center gap-1">
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={idx === 0}
+                          title="上移"
+                          onClick={() => {
+                            const next = [...itemsArr]
+                            ;[next[idx - 1], next[idx]] = [next[idx], next[idx - 1]]
+                            commitList(next)
+                          }}
+                        >
+                          <ArrowUp className="w-3 h-3" />
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={idx === itemsArr.length - 1}
+                          title="下移"
+                          onClick={() => {
+                            const next = [...itemsArr]
+                            ;[next[idx + 1], next[idx]] = [next[idx], next[idx + 1]]
+                            commitList(next)
+                          }}
+                        >
+                          <ArrowDown className="w-3 h-3" />
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          title="复制（自动清空密钥）"
+                          onClick={() => {
+                            const duplicated = clearSecretMasks(itemSchema, itemObj)
+                            const next = [...itemsArr]
+                            next.splice(idx + 1, 0, duplicated)
+                            commitList(next)
+                          }}
+                        >
+                          <Copy className="w-3 h-3" />
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          title="删除"
+                          onClick={() => {
+                            const next = [...itemsArr]
+                            next.splice(idx, 1)
+                            commitList(next)
+                          }}
+                        >
+                          <Trash2 className="w-3 h-3 text-rose-500" />
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+
+                  {!collapsed && (
+                    <div className="p-3 space-y-3">
+                      {itemProps.map(prop => (
+                        <SchemaFieldNode
+                          key={prop.key}
+                          fieldKey={prop.key}
+                          segments={[...segments, String(idx), prop.key]}
+                          node={prop.eff}
+                          rootData={rootData}
+                          required={prop.required}
+                          isCreate={isCreate}
+                          sources={sources}
+                          locks={locks}
+                          errorMap={errorMap}
+                          onUpdate={onUpdate}
+                          onJumpToYaml={onJumpToYaml}
+                          onAction={onAction}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+        {renderActions()}
+      </div>
+    )
+  }
+
+  if (widget === "kv-map") {
+    const mapObj =
+      currentVal && typeof currentVal === "object" && !Array.isArray(currentVal)
+        ? (currentVal as Record<string, any>)
+        : {}
+    const valueSchema: PhiliaJsonSchema =
+      node.additionalProperties && typeof node.additionalProperties === "object"
+        ? node.additionalProperties
+        : { type: "string" }
+    const entries = Object.keys(mapObj)
+
+    const addMapKey = () => {
+      const k = newMapKey.trim()
+      if (!k) return
+      if (k in mapObj) {
+        setMapKeyError(`键名 "${k}" 已存在`)
+        return
+      }
+      setMapKeyError(null)
+      onUpdate([...segments, k], buildDefaultFromSchema(valueSchema))
+      setNewMapKey("")
+    }
+
+    const commitRename = (oldKey: string) => {
+      const nextKey = renameDraft.trim()
+      if (!nextKey || nextKey === oldKey) {
+        setRenamingKey(null)
+        return
+      }
+      if (nextKey in mapObj) {
+        setMapKeyError(`键名 "${nextKey}" 已存在`)
+        return
+      }
+      setMapKeyError(null)
+      const nextMap: Record<string, any> = {}
+      for (const [k, v] of Object.entries(mapObj)) {
+        nextMap[k === oldKey ? nextKey : k] = v
+      }
+      onUpdate(segments, nextMap)
+      setRenamingKey(null)
+      setRenameDraft("")
+    }
+
+    return (
+      <div className="rounded-lg border border-zinc-200/90 dark:border-zinc-800/90 bg-white/80 dark:bg-zinc-950/40 p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-sm font-medium text-zinc-800 dark:text-zinc-200 flex items-center gap-1.5">
+              <span>{label}</span>
+              <Badge tone="neutral">KV 映射 · {entries.length} 项</Badge>
+            </div>
+            {description && (
+              <div className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">{description}</div>
+            )}
+          </div>
+          <span className="font-mono text-[11px] text-zinc-400">{pointer}</span>
+        </div>
+
+        <div className="space-y-2.5">
+          {entries.map(k => (
+            <div
+              key={joinPointer([...segments, k])}
+              className="rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50/60 dark:bg-zinc-900/40 p-2.5 space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                {renamingKey === k ? (
+                  <div className="flex items-center gap-1.5 flex-1">
+                    <Input
+                      value={renameDraft}
+                      onChange={e => setRenameDraft(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === "Enter") {
+                          e.preventDefault()
+                          commitRename(k)
+                        }
+                      }}
+                    />
+                    <Button size="xs" variant="primary" onClick={() => commitRename(k)}>
+                      保存键名
+                    </Button>
+                    <Button size="xs" variant="ghost" onClick={() => setRenamingKey(null)}>
+                      取消
+                    </Button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isReadonly}
+                    onClick={() => {
+                      setRenamingKey(k)
+                      setRenameDraft(k)
+                      setMapKeyError(null)
+                    }}
+                    className="font-mono text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                    title="点击重命名键"
+                  >
+                    {k}
+                  </button>
+                )}
+                {!isReadonly && (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => onUpdate([...segments, k], undefined)}
+                  >
+                    <Trash2 className="w-3 h-3 text-rose-500" />
+                  </Button>
+                )}
+              </div>
+              <SchemaFieldNode
+                fieldKey={k}
+                segments={[...segments, k]}
+                node={valueSchema}
+                rootData={rootData}
+                required={false}
+                isCreate={isCreate}
+                sources={sources}
+                locks={locks}
+                errorMap={errorMap}
+                onUpdate={onUpdate}
+                onJumpToYaml={onJumpToYaml}
+                onAction={onAction}
+              />
+            </div>
+          ))}
+          {entries.length === 0 && (
+            <div className="text-xs text-zinc-400 py-2 text-center">暂无键值对</div>
+          )}
+        </div>
+
+        {!isReadonly && (
+          <div className="flex items-center gap-2 pt-1">
+            <Input
+              placeholder="输入新键名..."
+              value={newMapKey}
+              onChange={e => {
+                setNewMapKey(e.target.value)
+                setMapKeyError(null)
+              }}
+              onKeyDown={e => {
+                if (e.key === "Enter") {
+                  e.preventDefault()
+                  addMapKey()
+                }
+              }}
+            />
+            <Button size="sm" variant="secondary" onClick={addMapKey}>
+              <Plus className="w-3.5 h-3.5" />
+              添加键
+            </Button>
+          </div>
+        )}
+        {mapKeyError && <p className="text-xs text-rose-500 font-medium">{mapKeyError}</p>}
+        {renderActions()}
+      </div>
+    )
+  }
 
   if (widget === "object" && node.properties) {
     const reqSet = new Set(node.required ?? [])
@@ -258,9 +699,12 @@ function SchemaFieldNode({
               locks={locks}
               errorMap={errorMap}
               onUpdate={onUpdate}
+              onJumpToYaml={onJumpToYaml}
+              onAction={onAction}
             />
           ))}
         </div>
+        {renderActions()}
       </div>
     )
   }
@@ -396,7 +840,7 @@ function SchemaFieldNode({
                 key={`${String(item)}-${idx}`}
                 className="inline-flex items-center gap-1 rounded-md bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30 px-2 py-0.5 text-xs font-mono"
               >
-                {String(item)}
+                {typeof item === "object" && item !== null ? JSON.stringify(item) : String(item)}
                 {!isReadonly && (
                   <button
                     type="button"
@@ -479,6 +923,8 @@ function SchemaFieldNode({
           onChange={e => onUpdate(segments, e.target.value)}
         />
       )}
+
+      {renderActions()}
 
       {fieldErrors.map((msg, i) => (
         <p key={i} className="text-xs text-rose-500 font-medium">

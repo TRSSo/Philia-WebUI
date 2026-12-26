@@ -1,5 +1,11 @@
 import { create } from "zustand"
-import type { NoticeDto, ProjectKind, ProjectSummaryDto, TtyStateDto } from "../shared/types.js"
+import type {
+  AuthRole,
+  NoticeDto,
+  ProjectKind,
+  ProjectSummaryDto,
+  TtyStateDto,
+} from "../shared/types.js"
 
 export type NavTab = "overview" | "config" | "topology" | "logs" | "tty" | "plugins"
 
@@ -17,6 +23,7 @@ export interface ToastItem {
 
 interface UiState {
   authenticated: boolean | null
+  role: AuthRole | null
   theme: "dark" | "light"
   activeTab: NavTab
   selectedProject: SelectedProjectRef | null
@@ -36,7 +43,7 @@ interface UiState {
   mobileSidebarOpen: boolean
   toasts: ToastItem[]
 
-  setAuthenticated: (auth: boolean) => void
+  setAuthenticated: (auth: boolean, role?: AuthRole | null) => void
   setTheme: (theme: "dark" | "light") => void
   toggleTheme: () => void
   setActiveTab: (tab: NavTab) => void
@@ -74,6 +81,7 @@ applyDocumentTheme(initialTheme)
 
 export const useUiStore = create<UiState>((set, get) => ({
   authenticated: null,
+  role: null,
   theme: initialTheme,
   activeTab: "overview",
   selectedProject: null,
@@ -93,7 +101,8 @@ export const useUiStore = create<UiState>((set, get) => ({
   mobileSidebarOpen: false,
   toasts: [],
 
-  setAuthenticated: authenticated => set({ authenticated }),
+  setAuthenticated: (authenticated, role) =>
+    set({ authenticated, role: authenticated ? (role ?? "admin") : null }),
 
   setTheme: theme => {
     if (typeof window !== "undefined") {

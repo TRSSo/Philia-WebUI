@@ -369,6 +369,34 @@ export function ConfigWorkspace() {
                 sources={configQuery.data.sources}
                 errors={liveValidation.errors}
                 onChange={handleFormChange}
+                onJumpToYaml={() => setMode("yaml")}
+                onAction={async (action, targetUrl) => {
+                  if (!selectedProject || action.kind !== "probe") return
+                  try {
+                    const res = await api.probeConfigEndpoint(
+                      selectedProject.kind,
+                      selectedProject.instanceName,
+                      targetUrl,
+                    )
+                    pushToast({
+                      tone: res.reachable ? "success" : "error",
+                      title: res.reachable
+                        ? `${action.label}：连通成功 (${res.latencyMs}ms)`
+                        : `${action.label}：连接失败`,
+                      detail: res.reachable
+                        ? res.status !== undefined
+                          ? `HTTP ${res.status}`
+                          : "WebSocket 握手成功"
+                        : res.error,
+                    })
+                  } catch (err) {
+                    pushToast({
+                      tone: "error",
+                      title: `${action.label}：探测失败`,
+                      detail: (err as Error).message,
+                    })
+                  }
+                }}
               />
             </Card>
           )}

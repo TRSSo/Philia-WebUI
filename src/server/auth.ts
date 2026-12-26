@@ -4,14 +4,17 @@ import fs from "node:fs/promises"
 import type { IncomingMessage } from "node:http"
 import Path from "node:path"
 import YAML from "yaml"
+import type { AuditLogEntryDto, AuthRole } from "../shared/types.js"
 import { writeYamlAtomicPreservingComments } from "./yaml-store.js"
 
 export const SESSION_COOKIE_NAME = "philia_webui_sid"
+const AUDIT_MAX_BYTES = 5 * 1024 * 1024
 
 export interface WebUiServerConfig {
   host: string
   port: number
   access_token: string
+  viewer_token?: string
   allowed_origins: string[]
   session_ttl_hours: number
   trust_proxy: boolean
@@ -25,6 +28,7 @@ interface SessionRecord {
   createdAt: number
   expiresAt: number
   ip: string
+  role?: AuthRole
 }
 
 interface PersistedSessionsFile {
@@ -48,6 +52,7 @@ export class AuthController {
   config!: WebUiServerConfig
   configPath: string
   sessionsPath: string
+  auditPath: string
   private sessions = new Map<string, SessionRecord>()
   private failedAttempts = new Map<string, { count: number; resetAt: number }>()
 
@@ -57,6 +62,7 @@ export class AuthController {
       host?: string
       port?: number
       token?: string
+      viewerToken?: string
       configPath?: string
       trustProxy?: boolean
       publicUrl?: string
@@ -66,10 +72,15 @@ export class AuthController {
       sessionTtlHours?: number
     } = {},
   ) {
-    this.configPath = overrides.configPath
-      ? Path.resolve(overrides.configPath)
-      : Path.join(workspaceRoot, "Project", "WebUI", "config.yml")
+    if (overrides.configPath) {
+      this.configPath = Path.resolve(overrides.configPath)
+    } else {
+      const canonical = Path.join(workspaceRoot, "Project", "WebUI", "config.yml")
+      const legacy = Path.join(workspaceRoot, "Project", "App", "WebUI", "config.yml")
+      this.configPath = !fss.existsSync(canonical) && fss.existsSync(legacy) ? legacy : canonical
+    }
     this.sessionsPath = Path.join(Path.dirname(this.configPath), "sessions.json")
+    this.auditPath = Path.join(Path.dirname(this.configPath), "audit.jsonl")
   }
 
   async init(): Promise<WebUiServerConfig> {
@@ -87,6 +98,12 @@ export class AuthController {
       (typeof diskCfg.access_token === "string" && diskCfg.access_token.trim().length >= 8
         ? diskCfg.access_token.trim()
         : generatedToken)
+
+    const viewerToken =
+      this.overrides.viewerToken?.trim() ||
+      (typeof diskCfg.viewer_token === "string" && diskCfg.viewer_token.trim().length >= 8
+        ? diskCfg.viewer_token.trim()
+        : undefined)
 
     const publicUrl =
       this.overrides.publicUrl?.trim() ||
@@ -129,6 +146,7 @@ export class AuthController {
             ? diskCfg.port
             : 2530,
       access_token: token,
+      ...(viewerToken ? { viewer_token: viewerToken } : {}),
       allowed_origins: Array.isArray(diskCfg.allowed_origins)
         ? diskCfg.allowed_origins.filter(x => typeof x === "string")
         : [],
@@ -293,6 +311,7 @@ export class AuthController {
               createdAt: rec.createdAt,
               expiresAt: rec.expiresAt,
               ip: typeof rec.ip === "string" ? rec.ip : "unknown",
+              role: rec.role === "viewer" ? "viewer" : "admin",
             })
           } else {
             pruned = true
@@ -328,6 +347,19 @@ export class AuthController {
     const a = crypto.createHash("sha256").update(candidate).digest()
     const b = crypto.createHash("sha256").update(this.config.access_token).digest()
     return crypto.timingSafeEqual(a, b)
+  }
+
+  verifyViewerToken(candidate: string | undefined | null): boolean {
+    if (!this.config.viewer_token || !candidate || typeof candidate !== "string") return false
+    const a = crypto.createHash("sha256").update(candidate).digest()
+    const b = crypto.createHash("sha256").update(this.config.viewer_token).digest()
+    return crypto.timingSafeEqual(a, b)
+  }
+
+  resolveTokenRole(candidate: string | undefined | null): AuthRole | null {
+    if (this.verifyToken(candidate)) return "admin"
+    if (this.verifyViewerToken(candidate)) return "viewer"
+    return null
   }
 
   async rotateToken(newToken?: string): Promise<{ token: string; revokedCount: number }> {
@@ -376,7 +408,10 @@ export class AuthController {
     this.failedAttempts.delete(ip)
   }
 
-  createSession(ip: string): { sid: string; maxAgeSec: number } {
+  createSession(
+    ip: string,
+    role: AuthRole = "admin",
+  ): { sid: string; maxAgeSec: number; role: AuthRole } {
     const sid = crypto.randomBytes(32).toString("base64url")
     const maxAgeSec = Math.floor(this.config.session_ttl_hours * 3600)
     const now = Date.now()
@@ -384,9 +419,10 @@ export class AuthController {
       createdAt: now,
       expiresAt: now + maxAgeSec * 1000,
       ip,
+      role,
     })
     this.persistSessions()
-    return { sid, maxAgeSec }
+    return { sid, maxAgeSec, role }
   }
 
   revokeSession(sid: string | undefined) {
@@ -396,17 +432,21 @@ export class AuthController {
     }
   }
 
-  verifySessionId(sid: string | undefined): boolean {
-    if (!sid) return false
+  getSessionRoleById(sid: string | undefined): AuthRole | null {
+    if (!sid) return null
     const hash = hashSessionId(sid)
     const rec = this.sessions.get(hash)
-    if (!rec) return false
+    if (!rec) return null
     if (Date.now() >= rec.expiresAt) {
       this.sessions.delete(hash)
       this.persistSessions()
-      return false
+      return null
     }
-    return true
+    return rec.role === "viewer" ? "viewer" : "admin"
+  }
+
+  verifySessionId(sid: string | undefined): boolean {
+    return this.getSessionRoleById(sid) !== null
   }
 
   parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
@@ -422,14 +462,60 @@ export class AuthController {
     return out
   }
 
-  isAuthenticatedRequest(headers: { cookie?: string; authorization?: string }): boolean {
+  getRequestRole(headers: { cookie?: string; authorization?: string }): AuthRole | null {
     const cookies = this.parseCookieHeader(headers.cookie)
-    if (this.verifySessionId(cookies[SESSION_COOKIE_NAME])) return true
+    const cookieRole = this.getSessionRoleById(cookies[SESSION_COOKIE_NAME])
+    if (cookieRole) return cookieRole
     const auth = headers.authorization
     if (auth?.startsWith("Bearer ")) {
-      return this.verifyToken(auth.slice(7).trim())
+      return this.resolveTokenRole(auth.slice(7).trim())
     }
-    return false
+    return null
+  }
+
+  isAuthenticatedRequest(headers: { cookie?: string; authorization?: string }): boolean {
+    return this.getRequestRole(headers) !== null
+  }
+
+  appendAuditLog(entry: Omit<AuditLogEntryDto, "ts">): void {
+    const record: AuditLogEntryDto = {
+      ts: Date.now(),
+      ...entry,
+    }
+    try {
+      const dir = Path.dirname(this.auditPath)
+      fss.mkdirSync(dir, { recursive: true })
+      if (fss.existsSync(this.auditPath)) {
+        const st = fss.statSync(this.auditPath)
+        if (st.size >= AUDIT_MAX_BYTES) {
+          const rotated = `${this.auditPath}.1`
+          fss.renameSync(this.auditPath, rotated)
+        }
+      }
+      fss.appendFileSync(this.auditPath, `${JSON.stringify(record)}\n`, {
+        encoding: "utf8",
+        mode: 0o600,
+      })
+    } catch {}
+  }
+
+  async readAuditLogs(limit = 200): Promise<AuditLogEntryDto[]> {
+    const clamped = Math.max(1, Math.min(1000, Math.floor(limit || 200)))
+    const entries: AuditLogEntryDto[] = []
+    for (const filePath of [`${this.auditPath}.1`, this.auditPath]) {
+      if (!fss.existsSync(filePath)) continue
+      try {
+        const raw = await fs.readFile(filePath, "utf8")
+        for (const line of raw.split("\n")) {
+          const trimmed = line.trim()
+          if (!trimmed) continue
+          try {
+            entries.push(JSON.parse(trimmed) as AuditLogEntryDto)
+          } catch {}
+        }
+      } catch {}
+    }
+    return entries.slice(-clamped).reverse()
   }
 
   isSecureRequest(headers: { xForwardedProto?: string }): boolean {

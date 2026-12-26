@@ -26,6 +26,7 @@ import {
 } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import type {
+  AuthRole,
   ProjectKind,
   ProjectSummaryDto,
   WebUiSettingsDto,
@@ -80,6 +81,8 @@ function formatRssMb(bytes?: number): string | null {
 export function App() {
   const queryClient = useQueryClient()
   const authenticated = useUiStore(s => s.authenticated)
+  const role = useUiStore(s => s.role)
+  const isAdmin = role !== "viewer"
   const setAuthenticated = useUiStore(s => s.setAuthenticated)
   const theme = useUiStore(s => s.theme)
   const toggleTheme = useUiStore(s => s.toggleTheme)
@@ -104,7 +107,7 @@ export function App() {
     })
     api
       .getSession()
-      .then(res => setAuthenticated(res.authenticated))
+      .then(res => setAuthenticated(res.authenticated, res.role))
       .catch(() => setAuthenticated(false))
     return () => setOnUnauthorized(null)
   }, [setAuthenticated])
@@ -139,7 +142,7 @@ export function App() {
   if (!authenticated) {
     return (
       <>
-        <LoginScreen onSuccess={() => setAuthenticated(true)} />
+        <LoginScreen onSuccess={loginRole => setAuthenticated(true, loginRole)} />
         <ToastViewport />
       </>
     )
@@ -174,16 +177,22 @@ export function App() {
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-1.5">
-            <Button size="sm" variant="primary" onClick={() => openCreateModal("impl")}>
-              <Plus className="w-3.5 h-3.5" />
-              新建 Impl
-            </Button>
-            <Button size="sm" variant="secondary" onClick={() => openCreateModal("app")}>
-              <Plus className="w-3.5 h-3.5" />
-              新建 App
-            </Button>
-          </div>
+          {isAdmin ? (
+            <div className="grid grid-cols-2 gap-1.5">
+              <Button size="sm" variant="primary" onClick={() => openCreateModal("impl")}>
+                <Plus className="w-3.5 h-3.5" />
+                新建 Impl
+              </Button>
+              <Button size="sm" variant="secondary" onClick={() => openCreateModal("app")}>
+                <Plus className="w-3.5 h-3.5" />
+                新建 App
+              </Button>
+            </div>
+          ) : (
+            <div className="px-2 py-1.5 rounded-lg bg-zinc-100 dark:bg-zinc-900 text-xs text-zinc-500 text-center">
+              只读访客视图 (Viewer)
+            </div>
+          )}
 
           <nav className="space-y-1">
             {NAV_ITEMS.map(item => {
@@ -240,6 +249,7 @@ export function App() {
             <h1 className="text-sm font-semibold">
               {NAV_ITEMS.find(n => n.id === activeTab)?.label}
             </h1>
+            {!isAdmin && <Badge tone="neutral">只读</Badge>}
           </div>
 
           <div className="flex items-center gap-2">
@@ -263,23 +273,27 @@ export function App() {
               )}
             </Button>
 
-            <Button
-              size="sm"
-              variant="ghost"
-              title="WebUI 系统设置"
-              onClick={() => setSettingsModalOpen(true)}
-            >
-              <Settings className="w-4 h-4" />
-            </Button>
+            {isAdmin && (
+              <>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  title="WebUI 系统设置"
+                  onClick={() => setSettingsModalOpen(true)}
+                >
+                  <Settings className="w-4 h-4" />
+                </Button>
 
-            <Button
-              size="sm"
-              variant="ghost"
-              title="轮换访问密钥"
-              onClick={() => setTokenModalOpen(true)}
-            >
-              <KeyRound className="w-4 h-4" />
-            </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  title="轮换访问密钥"
+                  onClick={() => setTokenModalOpen(true)}
+                >
+                  <KeyRound className="w-4 h-4" />
+                </Button>
+              </>
+            )}
 
             <Button size="sm" variant="ghost" onClick={toggleTheme} title="切换主题">
               {theme === "dark" ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
@@ -586,9 +600,71 @@ function RotateTokenModal({ onClose }: { onClose: () => void }) {
   )
 }
 
+function MetricsSparkline({ kind, name }: { kind: ProjectKind; name: string }) {
+  const historyQuery = useQuery({
+    queryKey: ["metrics-history", kind, name],
+    queryFn: () => api.getProjectMetricsHistory(kind, name, "1h"),
+    refetchInterval: 15_000,
+  })
+  const points = historyQuery.data ?? []
+  if (points.length < 2) return null
+
+  const w = 160
+  const h = 28
+  const rssValues = points.map(p => (p.rssBytes ?? 0) / (1024 * 1024))
+  const mpsValues = points.map(p => p.mps ?? 0)
+  const buildPath = (vals: number[]) => {
+    const min = Math.min(...vals)
+    const max = Math.max(...vals)
+    const span = max - min || 1
+    return vals
+      .map((v, i) => {
+        const x = (i / (vals.length - 1)) * w
+        const y = h - 2 - ((v - min) / span) * (h - 4)
+        return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`
+      })
+      .join(" ")
+  }
+
+  return (
+    <div
+      className="flex items-center gap-2 pt-1 text-[10px] text-zinc-400 font-mono"
+      title={`近 1 小时采样 (${points.length} 点): 蓝=RSS, 绿=FPS`}
+    >
+      <svg
+        width={w}
+        height={h}
+        viewBox={`0 0 ${w} ${h}`}
+        className="overflow-visible"
+        role="img"
+        aria-label={`近 1 小时采样 (${points.length} 点): 蓝=RSS, 绿=FPS`}
+      >
+        <title>{`近 1 小时采样 (${points.length} 点): 蓝=RSS, 绿=FPS`}</title>
+        <path
+          d={buildPath(rssValues)}
+          fill="none"
+          stroke="rgb(56 189 248)"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+        />
+        <path
+          d={buildPath(mpsValues)}
+          fill="none"
+          stroke="rgb(52 211 153)"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+        />
+      </svg>
+      <span>1h</span>
+    </div>
+  )
+}
+
 function OverviewDashboard() {
   const queryClient = useQueryClient()
   const projects = useUiStore(s => s.projects)
+  const role = useUiStore(s => s.role)
+  const isAdmin = role !== "viewer"
   const notices = useUiStore(s => s.notices)
   const selectProject = useUiStore(s => s.selectProject)
   const setSnifferProjectKey = useUiStore(s => s.setSnifferProjectKey)
@@ -683,27 +759,29 @@ function OverviewDashboard() {
           集群总内存 RSS: <strong>{formatRssMb(totalRss) ?? "0.0 MB"}</strong> · 实时 RPC 吞吐:{" "}
           <strong>{totalMps.toFixed(1)} 帧/秒</strong>
         </div>
-        <div className="flex items-center gap-2">
-          <input
-            ref={backupInputRef}
-            type="file"
-            accept="application/json,.json"
-            className="hidden"
-            onChange={e => {
-              const f = e.target.files?.[0]
-              if (f) handleImportBackupFile(f)
-              e.target.value = ""
-            }}
-          />
-          <Button size="xs" variant="outline" onClick={handleExportBackup}>
-            <Download className="w-3.5 h-3.5" />
-            导出脱敏备份
-          </Button>
-          <Button size="xs" variant="outline" onClick={() => backupInputRef.current?.click()}>
-            <Upload className="w-3.5 h-3.5" />
-            导入配置备份
-          </Button>
-        </div>
+        {isAdmin && (
+          <div className="flex items-center gap-2">
+            <input
+              ref={backupInputRef}
+              type="file"
+              accept="application/json,.json"
+              className="hidden"
+              onChange={e => {
+                const f = e.target.files?.[0]
+                if (f) handleImportBackupFile(f)
+                e.target.value = ""
+              }}
+            />
+            <Button size="xs" variant="outline" onClick={handleExportBackup}>
+              <Download className="w-3.5 h-3.5" />
+              导出脱敏备份
+            </Button>
+            <Button size="xs" variant="outline" onClick={() => backupInputRef.current?.click()}>
+              <Upload className="w-3.5 h-3.5" />
+              导入配置备份
+            </Button>
+          </div>
+        )}
       </div>
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
@@ -745,6 +823,7 @@ function OverviewDashboard() {
         kind="impl"
         items={implList}
         busy={actionMutation.isPending}
+        isAdmin={isAdmin}
         onCreate={() => openCreateModal("impl")}
         onSelectTab={(name, tab) => selectProject({ kind: "impl", instanceName: name }, tab)}
         onOpenSniffer={name => setSnifferProjectKey(toProjectKey("impl", name))}
@@ -756,6 +835,7 @@ function OverviewDashboard() {
         kind="app"
         items={appList}
         busy={actionMutation.isPending}
+        isAdmin={isAdmin}
         onCreate={() => openCreateModal("app")}
         onSelectTab={(name, tab) => selectProject({ kind: "app", instanceName: name }, tab)}
         onOpenSniffer={name => setSnifferProjectKey(toProjectKey("app", name))}
@@ -767,8 +847,10 @@ function OverviewDashboard() {
 
 function ProjectSectionGrid({
   title,
+  kind,
   items,
   busy,
+  isAdmin,
   onCreate,
   onSelectTab,
   onOpenSniffer,
@@ -778,6 +860,7 @@ function ProjectSectionGrid({
   kind: ProjectKind
   items: ProjectSummaryDto[]
   busy: boolean
+  isAdmin: boolean
   onCreate: () => void
   onSelectTab: (name: string, tab: NavTab) => void
   onOpenSniffer: (name: string) => void
@@ -787,10 +870,12 @@ function ProjectSectionGrid({
     <section className="space-y-3">
       <div className="flex items-center justify-between">
         <h2 className="text-sm font-semibold">{title}</h2>
-        <Button size="xs" variant="secondary" onClick={onCreate}>
-          <Plus className="w-3.5 h-3.5" />
-          新建实例
-        </Button>
+        {isAdmin && (
+          <Button size="xs" variant="secondary" onClick={onCreate}>
+            <Plus className="w-3.5 h-3.5" />
+            新建实例
+          </Button>
+        )}
       </div>
 
       {items.length === 0 ? (
@@ -824,15 +909,18 @@ function ProjectSectionGrid({
                   </div>
 
                   {isRunning && p.metrics && (
-                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px] font-mono">
-                      {rss && <Badge tone="sky">RSS {rss}</Badge>}
-                      {p.metrics.cpuPercent !== undefined && (
-                        <Badge tone="neutral">CPU {p.metrics.cpuPercent}%</Badge>
-                      )}
-                      <Badge tone="emerald">{p.metrics.mps ?? 0} fps</Badge>
-                      <Badge tone="neutral">
-                        事件 {p.metrics.inboundEvents} / API {p.metrics.apiCalls}
-                      </Badge>
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px] font-mono">
+                        {rss && <Badge tone="sky">RSS {rss}</Badge>}
+                        {p.metrics.cpuPercent !== undefined && (
+                          <Badge tone="neutral">CPU {p.metrics.cpuPercent}%</Badge>
+                        )}
+                        <Badge tone="emerald">{p.metrics.mps ?? 0} fps</Badge>
+                        <Badge tone="neutral">
+                          事件 {p.metrics.inboundEvents} / API {p.metrics.apiCalls}
+                        </Badge>
+                      </div>
+                      <MetricsSparkline kind={kind} name={p.instanceName} />
                     </div>
                   )}
 
@@ -851,58 +939,59 @@ function ProjectSectionGrid({
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-zinc-200 dark:border-zinc-800">
                   <div className="flex items-center gap-1.5">
-                    {isRunning ? (
-                      <>
+                    {isAdmin &&
+                      (isRunning ? (
+                        <>
+                          <Button
+                            size="xs"
+                            variant="danger"
+                            disabled={busy || Boolean(p.isSelf)}
+                            title={
+                              p.isSelf
+                                ? "当前为承载本页面的 WebUI 自身进程，请在宿主终端停止"
+                                : undefined
+                            }
+                            onClick={() => onAction("stop", p.instanceName)}
+                          >
+                            <Square className="w-3 h-3" />
+                            停止
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant={p.dirtyConfig ? "warning" : "secondary"}
+                            disabled={busy || Boolean(p.isSelf)}
+                            title={
+                              p.isSelf
+                                ? "当前为承载本页面的 WebUI 自身进程，请在宿主终端重启"
+                                : undefined
+                            }
+                            onClick={() => onAction("restart", p.instanceName)}
+                          >
+                            <RotateCw className="w-3 h-3" />
+                            重启
+                          </Button>
+                        </>
+                      ) : p.state === "CRASH_LOOP" ? (
                         <Button
                           size="xs"
-                          variant="danger"
+                          variant="warning"
                           disabled={busy || Boolean(p.isSelf)}
-                          title={
-                            p.isSelf
-                              ? "当前为承载本页面的 WebUI 自身进程，请在宿主终端停止"
-                              : undefined
-                          }
-                          onClick={() => onAction("stop", p.instanceName)}
-                        >
-                          <Square className="w-3 h-3" />
-                          停止
-                        </Button>
-                        <Button
-                          size="xs"
-                          variant={p.dirtyConfig ? "warning" : "secondary"}
-                          disabled={busy || Boolean(p.isSelf)}
-                          title={
-                            p.isSelf
-                              ? "当前为承载本页面的 WebUI 自身进程，请在宿主终端重启"
-                              : undefined
-                          }
-                          onClick={() => onAction("restart", p.instanceName)}
+                          onClick={() => onAction("reset_crash_loop", p.instanceName)}
                         >
                           <RotateCw className="w-3 h-3" />
-                          重启
+                          重置熔断并重启
                         </Button>
-                      </>
-                    ) : p.state === "CRASH_LOOP" ? (
-                      <Button
-                        size="xs"
-                        variant="warning"
-                        disabled={busy || Boolean(p.isSelf)}
-                        onClick={() => onAction("reset_crash_loop", p.instanceName)}
-                      >
-                        <RotateCw className="w-3 h-3" />
-                        重置熔断并重启
-                      </Button>
-                    ) : (
-                      <Button
-                        size="xs"
-                        variant="primary"
-                        disabled={busy}
-                        onClick={() => onAction("start", p.instanceName)}
-                      >
-                        <Play className="w-3 h-3" />
-                        启动
-                      </Button>
-                    )}
+                      ) : (
+                        <Button
+                          size="xs"
+                          variant="primary"
+                          disabled={busy}
+                          onClick={() => onAction("start", p.instanceName)}
+                        >
+                          <Play className="w-3 h-3" />
+                          启动
+                        </Button>
+                      ))}
                   </div>
 
                   <div className="flex items-center gap-1">
@@ -931,21 +1020,23 @@ function ProjectSectionGrid({
                     >
                       日志
                     </Button>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      disabled={busy || Boolean(p.isSelf)}
-                      title={
-                        p.isSelf ? "当前为承载本页面的 WebUI 自身进程，不可直接删除" : undefined
-                      }
-                      onClick={() => {
-                        if (window.confirm(`确认删除项目 ${p.instanceName} 及其配置目录？`)) {
-                          onAction("delete", p.instanceName)
+                    {isAdmin && (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={busy || Boolean(p.isSelf)}
+                        title={
+                          p.isSelf ? "当前为承载本页面的 WebUI 自身进程，不可直接删除" : undefined
                         }
-                      }}
-                    >
-                      <Trash2 className="w-3.5 h-3.5 text-rose-500" />
-                    </Button>
+                        onClick={() => {
+                          if (window.confirm(`确认删除项目 ${p.instanceName} 及其配置目录？`)) {
+                            onAction("delete", p.instanceName)
+                          }
+                        }}
+                      >
+                        <Trash2 className="w-3.5 h-3.5 text-rose-500" />
+                      </Button>
+                    )}
                   </div>
                 </div>
               </Card>
@@ -957,15 +1048,15 @@ function ProjectSectionGrid({
   )
 }
 
-function LoginScreen({ onSuccess }: { onSuccess: () => void }) {
+function LoginScreen({ onSuccess }: { onSuccess: (role?: AuthRole) => void }) {
   const [token, setToken] = useState("")
   const pushToast = useUiStore(s => s.pushToast)
 
   const loginMutation = useMutation({
     mutationFn: () => api.login(token.trim()),
-    onSuccess: () => {
+    onSuccess: res => {
       pushToast({ tone: "success", title: "认证通过，欢迎进入 Philia WebUI" })
-      onSuccess()
+      onSuccess(res.role)
     },
     onError: err => {
       pushToast({ tone: "error", title: "登录失败", detail: (err as Error).message })

@@ -21,6 +21,7 @@ import {
 import type {
   LogFileCategoryDto,
   LoggerEventDto,
+  MetricsHistoryPointDto,
   NoticeDto,
   PluginMarketCatalogItemDto,
   PluginSummaryDto,
@@ -125,6 +126,8 @@ const OFFICIAL_PLUGIN_MARKET: Array<Omit<PluginMarketCatalogItemDto, "installed"
 const CRASH_LOOP_WINDOW_MS = 120_000
 const CRASH_LOOP_MAX_ATTEMPTS = 5
 const MARKET_CACHE_TTL_MS = 5 * 60_000
+const METRICS_HISTORY_CAPACITY = 360
+const METRICS_SAMPLE_INTERVAL_MS = 10_000
 
 interface MetricsRateSnapshot {
   ts: number
@@ -148,6 +151,9 @@ interface ManagedProjectRuntime {
   includeHeartbeatPackets: boolean
   lastMetricsSample?: MetricsRateSnapshot
   latestMetrics?: ProjectMetricsDto
+  metricsHistory: MetricsHistoryPointDto[]
+  errorPacketCount: number
+  rpcDurationsMs: number[]
   userStopped?: boolean
   restartAttempts: number[]
   restartTimer?: NodeJS.Timeout
@@ -235,6 +241,7 @@ export class WorkspaceCoordinator {
   private packetBatchBuffers = new Map<string, RpcPacketEventDto[]>()
   private packetFlushTimer?: NodeJS.Timeout
   private pollTimer?: NodeJS.Timeout
+  private metricsTimer?: NodeJS.Timeout
   private zstdActiveCount = 0
 
   readonly selfProjectKey?: string
@@ -325,11 +332,21 @@ export class WorkspaceCoordinator {
       }
     }, 3000)
     this.pollTimer.unref?.()
+
+    this.metricsTimer = setInterval(() => {
+      for (const rec of this.runtimes.values()) {
+        if (rec.conn?.open) {
+          this.sampleRuntimeMetrics(rec).catch(() => {})
+        }
+      }
+    }, METRICS_SAMPLE_INTERVAL_MS)
+    this.metricsTimer.unref?.()
   }
 
   async shutdown() {
     this.shuttingDown = true
     if (this.pollTimer) clearInterval(this.pollTimer)
+    if (this.metricsTimer) clearInterval(this.metricsTimer)
     if (this.logFlushTimer) clearTimeout(this.logFlushTimer)
     if (this.packetFlushTimer) clearTimeout(this.packetFlushTimer)
     for (const r of this.runtimes.values()) {
@@ -464,6 +481,9 @@ export class WorkspaceCoordinator {
         packetSubCount: 0,
         followingPacketsRpc: false,
         includeHeartbeatPackets: false,
+        metricsHistory: [],
+        errorPacketCount: 0,
+        rpcDurationsMs: [],
         restartAttempts: [],
         mutex: Promise.resolve(),
       }
@@ -598,6 +618,16 @@ export class WorkspaceCoordinator {
       sizeBytes: Number(pkt.sizeBytes ?? 0),
       previewJson: String(pkt.previewJson ?? ""),
     }
+    const rec = this.runtimes.get(projectKey)
+    if (rec) {
+      if (item.kind === "error") rec.errorPacketCount++
+      if (typeof item.durationMs === "number" && Number.isFinite(item.durationMs)) {
+        rec.rpcDurationsMs.push(item.durationMs)
+        if (rec.rpcDurationsMs.length > 500) {
+          rec.rpcDurationsMs.splice(0, rec.rpcDurationsMs.length - 500)
+        }
+      }
+    }
     let list = this.packetBatchBuffers.get(projectKey)
     if (!list) {
       list = []
@@ -722,6 +752,29 @@ export class WorkspaceCoordinator {
         apiCalls: Number(raw.apiCalls ?? 0),
       }
       rec.latestMetrics = dto
+      const lastPoint = rec.metricsHistory[rec.metricsHistory.length - 1]
+      if (!lastPoint || now - lastPoint.ts >= METRICS_SAMPLE_INTERVAL_MS - 500) {
+        let p95RpcMs: number | undefined
+        if (rec.rpcDurationsMs.length > 0) {
+          const sorted = [...rec.rpcDurationsMs].sort((a, b) => a - b)
+          const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))
+          p95RpcMs = Math.round(sorted[idx] * 10) / 10
+          rec.rpcDurationsMs.length = 0
+        }
+        rec.metricsHistory.push({
+          ts: now,
+          ...(dto.rssBytes !== undefined ? { rssBytes: dto.rssBytes } : {}),
+          ...(dto.cpuPercent !== undefined ? { cpuPercent: dto.cpuPercent } : {}),
+          mps: dto.mps ?? 0,
+          inboundEvents: dto.inboundEvents,
+          apiCalls: dto.apiCalls,
+          errorPackets: rec.errorPacketCount,
+          ...(p95RpcMs !== undefined ? { p95RpcMs } : {}),
+        })
+        if (rec.metricsHistory.length > METRICS_HISTORY_CAPACITY) {
+          rec.metricsHistory.splice(0, rec.metricsHistory.length - METRICS_HISTORY_CAPACITY)
+        }
+      }
       return dto
     } catch {
       return rec.latestMetrics
@@ -735,6 +788,19 @@ export class WorkspaceCoordinator {
     const rec = this.ensureRuntimeRecord(kind, instanceName)
     if (!(await this.attachManagerSocketIfRunning(rec))) return null
     return (await this.sampleRuntimeMetrics(rec)) ?? null
+  }
+
+  getProjectMetricsHistory(
+    kind: ProjectKind,
+    instanceName: string,
+    windowKey: "15m" | "1h" = "1h",
+  ): MetricsHistoryPointDto[] {
+    const key = this.projectKey(kind, instanceName)
+    const rec = this.runtimes.get(key)
+    if (!rec) return []
+    const cutoffMs = windowKey === "15m" ? 15 * 60_000 : 60 * 60_000
+    const minTs = Date.now() - cutoffMs
+    return rec.metricsHistory.filter(pt => pt.ts >= minTs)
   }
 
   private async readRawConfigObj(dir: string): Promise<Record<string, any> | null> {
@@ -2640,28 +2706,166 @@ export class WorkspaceCoordinator {
     }
   }
 
-  async updateGitPlugin(
-    name: string,
-  ): Promise<{ branch?: string; commit?: string; plugins: PluginSummaryDto[] }> {
-    const safeName = assertSafeSegment(name, "插件名")
-    let targetDir = ""
+  private findPluginDir(safeName: string): string {
     for (const dirName of ["plugin", "plugins"]) {
       const candidate = Path.join(this.workspaceRoot, dirName, safeName)
-      if (fss.existsSync(Path.join(candidate, ".git"))) {
-        targetDir = candidate
-        break
+      if (fss.existsSync(candidate) && fss.statSync(candidate).isDirectory()) {
+        return candidate
       }
     }
-    if (!targetDir) throw Error(`插件 ${safeName} 不是通过 Git 克隆安装的仓库`)
+    return ""
+  }
 
-    await execFileAsync("git", ["-C", targetDir, "pull", "--ff-only"], { timeout: 60000 })
+  private async isGitWorkingTreeDirty(targetDir: string): Promise<boolean> {
+    try {
+      const { stdout } = await execFileAsync("git", ["-C", targetDir, "status", "--porcelain"], {
+        timeout: 15000,
+      })
+      return stdout.trim().length > 0
+    } catch {
+      return false
+    }
+  }
+
+  async checkPluginUpdate(name: string): Promise<{
+    branch?: string
+    localCommit?: string
+    remoteCommit?: string
+    updateAvailable: boolean
+    dirty: boolean
+  }> {
+    const safeName = assertSafeSegment(name, "插件名")
+    const targetDir = this.findPluginDir(safeName)
+    if (!targetDir || !fss.existsSync(Path.join(targetDir, ".git"))) {
+      throw Error(`插件 ${safeName} 不是通过 Git 克隆安装的仓库`)
+    }
+    const meta = await this.inspectPluginGitMeta(targetDir)
+    const dirty = await this.isGitWorkingTreeDirty(targetDir)
+    const branch = meta.gitBranch || "HEAD"
+    let remoteCommit: string | undefined
+    try {
+      const ref = branch === "HEAD" ? "HEAD" : `refs/heads/${branch}`
+      const { stdout } = await execFileAsync("git", ["-C", targetDir, "ls-remote", "origin", ref], {
+        timeout: 20000,
+      })
+      const firstLine = stdout.trim().split(/\r?\n/)[0] ?? ""
+      const sha = firstLine.split(/\s+/)[0] ?? ""
+      if (sha) remoteCommit = sha.slice(0, 7)
+    } catch {}
+    const updateAvailable = Boolean(
+      remoteCommit && meta.gitCommit && remoteCommit !== meta.gitCommit,
+    )
+    return {
+      branch: meta.gitBranch,
+      localCommit: meta.gitCommit,
+      remoteCommit,
+      updateAvailable,
+      dirty,
+    }
+  }
+
+  async updateGitPlugin(
+    name: string,
+    opts?: { resetToRemote?: boolean; build?: boolean },
+  ): Promise<{
+    prevCommit?: string
+    branch?: string
+    commit?: string
+    resetPerformed?: boolean
+    built?: boolean
+    plugins: PluginSummaryDto[]
+  }> {
+    const safeName = assertSafeSegment(name, "插件名")
+    const targetDir = this.findPluginDir(safeName)
+    if (!targetDir || !fss.existsSync(Path.join(targetDir, ".git"))) {
+      throw Error(`插件 ${safeName} 不是通过 Git 克隆安装的仓库`)
+    }
+
+    const beforeMeta = await this.inspectPluginGitMeta(targetDir)
+    const prevCommit = beforeMeta.gitCommit
+    let resetPerformed = false
+    try {
+      await execFileAsync("git", ["-C", targetDir, "pull", "--ff-only"], { timeout: 60000 })
+    } catch (err) {
+      if (!opts?.resetToRemote) throw err
+      const dirty = await this.isGitWorkingTreeDirty(targetDir)
+      if (dirty) {
+        throw Error(`插件 ${safeName} 存在未提交的本地修改，已拒绝 resetToRemote 覆盖`)
+      }
+      const branch =
+        beforeMeta.gitBranch && beforeMeta.gitBranch !== "HEAD" ? beforeMeta.gitBranch : "HEAD"
+      await execFileAsync("git", ["-C", targetDir, "fetch", "--depth", "1", "origin", branch], {
+        timeout: 60000,
+      })
+      await execFileAsync("git", ["-C", targetDir, "reset", "--hard", "FETCH_HEAD"], {
+        timeout: 30000,
+      })
+      resetPerformed = true
+    }
+
+    let built = false
+    if (opts?.build && this.hostMods?.ProjectRegistry) {
+      await this.buildWorkspacePlugin(safeName)
+      built = true
+    }
     const gitMeta = await this.inspectPluginGitMeta(targetDir)
     const plugins = await this.listPlugins()
     return {
+      prevCommit,
       branch: gitMeta.gitBranch,
       commit: gitMeta.gitCommit,
+      resetPerformed,
+      built,
       plugins,
     }
+  }
+
+  async uninstallPlugin(
+    name: string,
+    opts?: { force?: boolean },
+  ): Promise<{ removed: string; referencingProjects: string[]; plugins: PluginSummaryDto[] }> {
+    const safeName = assertSafeSegment(name, "插件名")
+    let targetDir = ""
+    let matchedBase = ""
+    for (const dirName of ["plugin", "plugins"]) {
+      const baseDir = Path.join(this.workspaceRoot, dirName)
+      if (!fss.existsSync(baseDir)) continue
+      const candidate = await resolveConfinedPath(baseDir, safeName)
+      if (fss.existsSync(candidate) && fss.statSync(candidate).isDirectory()) {
+        targetDir = candidate
+        matchedBase = baseDir
+        break
+      }
+    }
+    if (!targetDir || !matchedBase) {
+      throw Error(`未找到已安装的插件 ${safeName}`)
+    }
+
+    const referencingProjects: string[] = []
+    for (const kind of ["impl", "app"] as ProjectKind[]) {
+      const base = Path.join(this.workspaceRoot, "Project", kind === "impl" ? "Impl" : "App")
+      const entries = await fs.readdir(base, { withFileTypes: true }).catch(() => [])
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue
+        const cfg = await this.readRawConfigObj(Path.join(base, ent.name))
+        if (cfg && String(cfg.name ?? "") === safeName) {
+          referencingProjects.push(this.projectKey(kind, ent.name))
+        }
+      }
+    }
+
+    if (referencingProjects.length > 0 && !opts?.force) {
+      throw Error(
+        `插件 ${safeName} 正被以下项目引用: ${referencingProjects.join(", ")}（如需强制卸载请传入 force: true）`,
+      )
+    }
+
+    await fs.rm(targetDir, { recursive: true, force: true })
+    if (this.hostMods?.ProjectRegistry?.refreshPlugins) {
+      await this.hostMods.ProjectRegistry.refreshPlugins(this.workspacePluginDirs()).catch(() => {})
+    }
+    const plugins = await this.listPlugins()
+    return { removed: safeName, referencingProjects, plugins }
   }
 
   async scaffoldPlugin(opts: {
