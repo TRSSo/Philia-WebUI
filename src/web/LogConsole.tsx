@@ -1,11 +1,15 @@
 import { useQuery } from "@tanstack/react-query"
 import Anser from "anser"
-import { Archive, ArrowDownToLine, Eraser, RefreshCw, TerminalSquare } from "lucide-react"
+import { Archive, ArrowDownToLine, Download, Eraser, RefreshCw, TerminalSquare } from "lucide-react"
 import React, { Suspense, useEffect, useMemo, useState } from "react"
 import { VList } from "virtua"
-import type { LoggerEventDto } from "../shared/types.js"
 import { api } from "./api.js"
-import { projectLogStore, useProjectLogs } from "./log-buffer.js"
+import {
+  type MergedLoggerEvent,
+  mergeProjectLogs,
+  projectLogStore,
+  useMultiProjectVersion,
+} from "./log-buffer.js"
 import { Badge, Button, Card, Input } from "./ui.js"
 import { toProjectKey, useUiStore } from "./ui-store.js"
 import { realtimeWs } from "./ws.js"
@@ -43,6 +47,16 @@ function AnsiSpanRow({ text }: { text: string }) {
   )
 }
 
+function downloadBlob(content: string, filename: string, mime: string) {
+  const blob = new Blob([content], { type: mime })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement("a")
+  a.href = url
+  a.download = filename
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
 export function LogConsole() {
   const projects = useUiStore(s => s.projects)
   const selectedProject = useUiStore(s => s.selectedProject)
@@ -56,46 +70,110 @@ export function LogConsole() {
     file: string
   } | null>(null)
 
-  const projectKey = selectedProject
+  const primaryProjectKey = selectedProject
     ? toProjectKey(selectedProject.kind, selectedProject.instanceName)
     : ""
 
-  const selectedKind = selectedProject?.kind
-  const selectedName = selectedProject?.instanceName
+  const [selectedKeys, setSelectedKeys] = useState<string[]>(() =>
+    primaryProjectKey ? [primaryProjectKey] : [],
+  )
 
-  // Initial memory log backfill + live WS subscription
   useEffect(() => {
-    if (!selectedKind || !selectedName || !projectKey) return
-    let cancelled = false
-    api
-      .getMemoryLogs(selectedKind, selectedName, 0, 500)
-      .then(events => {
-        if (!cancelled && events.length > 0) {
-          projectLogStore.replaceAll(projectKey, events)
-        }
-      })
-      .catch(() => {})
+    if (primaryProjectKey && !selectedKeys.includes(primaryProjectKey)) {
+      setSelectedKeys(prev => (prev.length === 0 ? [primaryProjectKey] : prev))
+    }
+  }, [primaryProjectKey, selectedKeys])
 
-    const unsub = realtimeWs.subscribeLogs(projectKey, 0)
+  const activeKeys = useMemo(() => {
+    if (selectedKeys.length > 0) return selectedKeys
+    return primaryProjectKey ? [primaryProjectKey] : []
+  }, [selectedKeys, primaryProjectKey])
+
+  const toggleProjectKey = (key: string) => {
+    setSelectedKeys(prev => {
+      if (prev.includes(key)) {
+        return prev.length > 1 ? prev.filter(k => k !== key) : prev
+      }
+      return [...prev, key]
+    })
+    const [kind, ...rest] = key.split(":")
+    if (kind === "impl" || kind === "app") {
+      selectProject({ kind, instanceName: rest.join(":") })
+      setSelectedArchive(null)
+    }
+  }
+
+  // Initial memory log backfill + live WS subscription for all selected projects
+  useEffect(() => {
+    if (activeKeys.length === 0) return
+    let cancelled = false
+    const unsubs: Array<() => void> = []
+
+    for (const key of activeKeys) {
+      const [kind, ...rest] = key.split(":")
+      const name = rest.join(":")
+      if ((kind === "impl" || kind === "app") && name) {
+        api
+          .getMemoryLogs(kind, name, 0, 500)
+          .then(events => {
+            if (!cancelled && events.length > 0) {
+              projectLogStore.replaceAll(key, events)
+            }
+          })
+          .catch(() => {})
+      }
+      unsubs.push(realtimeWs.subscribeLogs(key, 0))
+    }
+
     return () => {
       cancelled = true
-      unsub()
+      for (const u of unsubs) u()
     }
-  }, [selectedKind, selectedName, projectKey])
+  }, [activeKeys])
 
-  const allEvents = useProjectLogs(projectKey)
+  const version = useMultiProjectVersion(activeKeys)
+
+  const mergedEvents = useMemo(() => {
+    void version
+    return mergeProjectLogs(activeKeys)
+  }, [activeKeys, version])
 
   const filteredEvents = useMemo(() => {
     const kw = keyword.trim().toLowerCase()
-    return allEvents.filter(ev => {
+    return mergedEvents.filter(({ projectKey, event: ev }) => {
       if (ev.level < minLevel) return false
       if (!kw) return true
       return (
+        projectKey.toLowerCase().includes(kw) ||
         ev.name.toLowerCase().includes(kw) ||
         ev.data.some(chunk => chunk.toLowerCase().includes(kw))
       )
     })
-  }, [allEvents, minLevel, keyword])
+  }, [mergedEvents, minLevel, keyword])
+
+  const handleExportLog = () => {
+    const lines = filteredEvents.map(({ projectKey, event: ev }) => {
+      const meta = LEVEL_META[ev.level] ?? LEVEL_META[2]
+      const ts = new Date(ev.time).toISOString()
+      return `[${ts}] [${meta.label}] [${projectKey}] [${ev.name}] ${ev.data.join(" ")}`
+    })
+    downloadBlob(
+      `${lines.join("\n")}\n`,
+      `philia-logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.log`,
+      "text/plain;charset=utf-8",
+    )
+  }
+
+  const handleExportJsonl = () => {
+    const lines = filteredEvents.map(({ projectKey, event: ev }) =>
+      JSON.stringify({ project: projectKey, ...ev }),
+    )
+    downloadBlob(
+      `${lines.join("\n")}\n`,
+      `philia-logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.jsonl`,
+      "application/x-ndjson;charset=utf-8",
+    )
+  }
 
   const filesQuery = useQuery({
     queryKey: ["log-files", selectedProject?.kind, selectedProject?.instanceName],
@@ -130,95 +208,133 @@ export function LogConsole() {
     )
   }
 
+  const showProjectBadge = activeKeys.length > 1
+
   return (
     <div className="space-y-4">
-      <Card className="p-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <select
-            value={selectedProject ? `${selectedProject.kind}:${selectedProject.instanceName}` : ""}
-            onChange={e => {
-              const [kind, ...rest] = e.target.value.split(":")
-              if (kind === "impl" || kind === "app") {
-                selectProject({ kind, instanceName: rest.join(":") })
-                setSelectedArchive(null)
-              }
-            }}
-            className="h-9 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 text-sm font-medium"
-          >
-            {projects.map(p => (
-              <option key={`${p.kind}:${p.instanceName}`} value={`${p.kind}:${p.instanceName}`}>
-                [{p.kind === "impl" ? "Impl" : "App"}] {p.instanceName}
-              </option>
-            ))}
-          </select>
+      <Card className="p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <select
+              value={minLevel}
+              onChange={e => setMinLevel(Number(e.target.value))}
+              className="h-9 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 text-xs"
+            >
+              <option value={0}>全部级别 (&gt;= TRACE)</option>
+              <option value={1}>&gt;= DEBUG</option>
+              <option value={2}>&gt;= INFO</option>
+              <option value={3}>&gt;= WARN</option>
+              <option value={4}>&gt;= ERROR</option>
+            </select>
 
-          <select
-            value={minLevel}
-            onChange={e => setMinLevel(Number(e.target.value))}
-            className="h-9 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 text-xs"
-          >
-            <option value={0}>全部级别 (&gt;= TRACE)</option>
-            <option value={1}>&gt;= DEBUG</option>
-            <option value={2}>&gt;= INFO</option>
-            <option value={3}>&gt;= WARN</option>
-            <option value={4}>&gt;= ERROR</option>
-          </select>
+            <div className="w-56">
+              <Input
+                placeholder="过滤项目、模块名或关键字..."
+                value={keyword}
+                onChange={e => setKeyword(e.target.value)}
+              />
+            </div>
+          </div>
 
-          <div className="w-56">
-            <Input
-              placeholder="过滤模块名或日志关键字..."
-              value={keyword}
-              onChange={e => setKeyword(e.target.value)}
-            />
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-lg border border-zinc-300 dark:border-zinc-700 p-0.5 bg-zinc-100 dark:bg-zinc-800/80">
+              <button
+                type="button"
+                onClick={() => setViewMode("virtual")}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer ${
+                  viewMode === "virtual"
+                    ? "bg-white dark:bg-zinc-900 text-indigo-600 dark:text-indigo-300"
+                    : "text-zinc-600 dark:text-zinc-400"
+                }`}
+              >
+                <ArrowDownToLine className="w-3.5 h-3.5" />
+                虚拟流列表 ({filteredEvents.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode("xterm")}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer ${
+                  viewMode === "xterm"
+                    ? "bg-white dark:bg-zinc-900 text-indigo-600 dark:text-indigo-300"
+                    : "text-zinc-600 dark:text-zinc-400"
+                }`}
+              >
+                <TerminalSquare className="w-3.5 h-3.5" />
+                原始终端
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode("archive")}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer ${
+                  viewMode === "archive"
+                    ? "bg-white dark:bg-zinc-900 text-indigo-600 dark:text-indigo-300"
+                    : "text-zinc-600 dark:text-zinc-400"
+                }`}
+              >
+                <Archive className="w-3.5 h-3.5" />
+                .log.zst 归档
+              </button>
+            </div>
+
+            {viewMode === "virtual" && (
+              <>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={filteredEvents.length === 0}
+                  onClick={handleExportLog}
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  .log
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={filteredEvents.length === 0}
+                  onClick={handleExportJsonl}
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  .jsonl
+                </Button>
+              </>
+            )}
+
+            {viewMode !== "archive" && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  for (const key of activeKeys) projectLogStore.clear(key)
+                }}
+              >
+                <Eraser className="w-3.5 h-3.5" />
+                清屏
+              </Button>
+            )}
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-lg border border-zinc-300 dark:border-zinc-700 p-0.5 bg-zinc-100 dark:bg-zinc-800/80">
-            <button
-              type="button"
-              onClick={() => setViewMode("virtual")}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer ${
-                viewMode === "virtual"
-                  ? "bg-white dark:bg-zinc-900 text-indigo-600 dark:text-indigo-300"
-                  : "text-zinc-600 dark:text-zinc-400"
-              }`}
-            >
-              <ArrowDownToLine className="w-3.5 h-3.5" />
-              虚拟流列表 ({filteredEvents.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode("xterm")}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer ${
-                viewMode === "xterm"
-                  ? "bg-white dark:bg-zinc-900 text-indigo-600 dark:text-indigo-300"
-                  : "text-zinc-600 dark:text-zinc-400"
-              }`}
-            >
-              <TerminalSquare className="w-3.5 h-3.5" />
-              原始终端
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode("archive")}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer ${
-                viewMode === "archive"
-                  ? "bg-white dark:bg-zinc-900 text-indigo-600 dark:text-indigo-300"
-                  : "text-zinc-600 dark:text-zinc-400"
-              }`}
-            >
-              <Archive className="w-3.5 h-3.5" />
-              .log.zst 归档
-            </button>
-          </div>
-
-          {viewMode !== "archive" && (
-            <Button size="sm" variant="outline" onClick={() => projectLogStore.clear(projectKey)}>
-              <Eraser className="w-3.5 h-3.5" />
-              清屏
-            </Button>
-          )}
+        {/* Multi-project selector chips */}
+        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-zinc-200 dark:border-zinc-800">
+          <span className="text-[11px] text-zinc-500 mr-1">订阅实例 (支持多选合并):</span>
+          {projects.map(p => {
+            const key = toProjectKey(p.kind, p.instanceName)
+            const active = activeKeys.includes(key)
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => toggleProjectKey(key)}
+                className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition cursor-pointer ${
+                  active
+                    ? "bg-indigo-600 text-white border-indigo-600"
+                    : "bg-zinc-50 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400 border-zinc-300 dark:border-zinc-700 hover:border-indigo-400"
+                }`}
+              >
+                [{p.kind === "impl" ? "Impl" : "App"}] {p.instanceName}
+              </button>
+            )
+          })}
         </div>
       </Card>
 
@@ -230,18 +346,22 @@ export function LogConsole() {
             </div>
           ) : (
             <VList style={{ height: "100%" }}>
-              {filteredEvents.map((ev: LoggerEventDto, idx: number) => {
+              {filteredEvents.map((item: MergedLoggerEvent, idx: number) => {
+                const ev = item.event
                 const meta = LEVEL_META[ev.level] ?? LEVEL_META[2]
                 const timeStr = new Date(ev.time).toLocaleTimeString("zh-CN", {
                   hour12: false,
                 })
                 return (
                   <div
-                    key={`${ev.time}-${idx}`}
+                    key={`${item.projectKey}-${ev.time}-${idx}`}
                     className="py-0.5 px-2 hover:bg-zinc-900/90 rounded flex items-start gap-2 leading-5 break-all"
                   >
                     <span className="text-zinc-500 shrink-0">[{timeStr}]</span>
                     <span className={`w-12 shrink-0 ${meta.color}`}>[{meta.label}]</span>
+                    {showProjectBadge && (
+                      <span className="text-emerald-400 shrink-0">[{item.projectKey}]</span>
+                    )}
                     <span className="text-indigo-400 shrink-0">[{ev.name}]</span>
                     <span className="text-zinc-100 whitespace-pre-wrap">
                       <AnsiSpanRow text={ev.data.join(" ")} />
@@ -260,7 +380,7 @@ export function LogConsole() {
             </Card>
           }
         >
-          <LazyXtermPane projectKey={projectKey} />
+          <LazyXtermPane projectKey={primaryProjectKey || activeKeys[0] || ""} />
         </Suspense>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-[280px_1fr] gap-4">
