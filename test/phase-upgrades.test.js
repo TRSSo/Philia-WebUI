@@ -303,3 +303,124 @@ test("uninstallPlugin enforces project reference guard and supports force=true",
     fs.rmSync(ws, { recursive: true, force: true })
   }
 })
+
+test("in-WebUI viewer_token endpoints hot-enable, rotate, support magic link, reject collisions, and disable", async () => {
+  const ws = makeTempWorkspace()
+  try {
+    const cfgDir = path.join(ws, "Project", "WebUI")
+    fs.mkdirSync(cfgDir, { recursive: true })
+    const cfgPath = path.join(cfgDir, "config.yml")
+    fs.writeFileSync(
+      cfgPath,
+      "# WebUI config comment preserved\nhost: 127.0.0.1\nport: 0\naccess_token: admin-master-pass-8888\n",
+      "utf8",
+    )
+
+    const srv = await startWebUiServer({
+      workspaceRoot: ws,
+      host: "127.0.0.1",
+      port: 0,
+      configPath: cfgPath,
+    })
+    try {
+      const aLogin = await fetch(`${srv.url}/api/v1/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: "admin-master-pass-8888" }),
+      })
+      assert.equal(aLogin.status, 200)
+      const adminCookie = aLogin.headers.get("set-cookie")?.split(";")[0] ?? ""
+
+      // Initial viewer-token status is disabled
+      const st0 = await (
+        await fetch(`${srv.url}/api/v1/auth/viewer-token`, { headers: { cookie: adminCookie } })
+      ).json()
+      assert.equal(st0.ok, true)
+      assert.equal(st0.enabled, false)
+
+      // Collision with admin token is rejected
+      const dupRes = await fetch(`${srv.url}/api/v1/auth/viewer-token`, {
+        method: "POST",
+        headers: { cookie: adminCookie, "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true, newToken: "admin-master-pass-8888" }),
+      })
+      assert.equal(dupRes.status, 400)
+
+      // Short token (< 8 chars) is rejected
+      const shortRes = await fetch(`${srv.url}/api/v1/auth/viewer-token`, {
+        method: "POST",
+        headers: { cookie: adminCookie, "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true, newToken: "short7" }),
+      })
+      assert.equal(shortRes.status, 400)
+
+      // Enable custom viewer_token without restarting WebUI
+      const setRes = await fetch(`${srv.url}/api/v1/auth/viewer-token`, {
+        method: "POST",
+        headers: { cookie: adminCookie, "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true, newToken: "share-panel-readonly-99" }),
+      })
+      assert.equal(setRes.status, 200)
+      const setBody = await setRes.json()
+      assert.equal(setBody.enabled, true)
+      assert.equal(setBody.token, "share-panel-readonly-99")
+
+      // Disk YAML updated atomically with comment preserved
+      const diskAfterSet = fs.readFileSync(cfgPath, "utf8")
+      assert.ok(diskAfterSet.includes("# WebUI config comment preserved"))
+      assert.ok(diskAfterSet.includes("viewer_token: share-panel-readonly-99"))
+
+      // Viewer can log in via magic link /?token=... and receives viewer role cookie
+      const magicRes = await fetch(`${srv.url}/?token=share-panel-readonly-99`, {
+        redirect: "manual",
+      })
+      assert.equal(magicRes.status, 302)
+      const viewerCookie = magicRes.headers.get("set-cookie")?.split(";")[0] ?? ""
+      assert.ok(viewerCookie.includes("philia_webui_sid="))
+
+      const vSession = await (
+        await fetch(`${srv.url}/api/v1/auth/session`, { headers: { cookie: viewerCookie } })
+      ).json()
+      assert.equal(vSession.authenticated, true)
+      assert.equal(vSession.role, "viewer")
+
+      // Viewer cannot access /api/v1/auth/viewer-token
+      const vForbidden = await fetch(`${srv.url}/api/v1/auth/viewer-token`, {
+        headers: { cookie: viewerCookie },
+      })
+      assert.equal(vForbidden.status, 403)
+
+      // Disable viewer_token -> revokes viewer session immediately while keeping admin session valid
+      const disRes = await fetch(`${srv.url}/api/v1/auth/viewer-token`, {
+        method: "POST",
+        headers: { cookie: adminCookie, "content-type": "application/json" },
+        body: JSON.stringify({ enabled: false }),
+      })
+      assert.equal(disRes.status, 200)
+      const disBody = await disRes.json()
+      assert.equal(disBody.enabled, false)
+      assert.equal(disBody.revokedSessions, 1)
+
+      const vAfterDis = await (
+        await fetch(`${srv.url}/api/v1/auth/session`, { headers: { cookie: viewerCookie } })
+      ).json()
+      assert.equal(vAfterDis.authenticated, false)
+
+      const aAfterDis = await (
+        await fetch(`${srv.url}/api/v1/auth/session`, { headers: { cookie: adminCookie } })
+      ).json()
+      assert.equal(aAfterDis.authenticated, true)
+      assert.equal(aAfterDis.role, "admin")
+
+      const diskAfterDis = fs.readFileSync(cfgPath, "utf8")
+      assert.ok(
+        !diskAfterDis.includes("viewer_token"),
+        "viewer_token should be removed from config.yml",
+      )
+    } finally {
+      await srv.close()
+    }
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true })
+  }
+})

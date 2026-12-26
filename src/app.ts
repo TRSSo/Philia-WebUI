@@ -11,6 +11,7 @@ export interface WebUiPluginProjectConfig {
   host?: string
   port?: number
   access_token?: string
+  viewer_token?: string
   allowed_origins?: string[]
   session_ttl_hours?: number
   trust_proxy?: boolean
@@ -148,6 +149,20 @@ export class Project {
             order: 12,
           },
         },
+        viewer_token: {
+          type: "string",
+          title: "只读分享密码 (Viewer Token)",
+          description:
+            "可选，设置后他人可用该密码以只读身份查看状态面板，也可在网页右上角钥匙图标中随时设置或关闭",
+          "x-philia": {
+            title: "只读分享密码 (可选)",
+            prompt: "请输入只读分享密码 (直接回车暂不开启):",
+            widget: "password",
+            secret: true,
+            omitIfEmpty: true,
+            order: 13,
+          },
+        },
         trust_proxy: {
           type: "boolean",
           default: false,
@@ -156,7 +171,7 @@ export class Project {
           "x-philia": {
             title: "信任反向代理 (x-forwarded-proto)",
             widget: "checkbox",
-            order: 13,
+            order: 14,
           },
         },
         public_url: {
@@ -167,7 +182,7 @@ export class Project {
             title: "公网访问地址 (可选)",
             widget: "text",
             omitIfEmpty: true,
-            order: 14,
+            order: 15,
           },
         },
         auto_restart: {
@@ -178,7 +193,7 @@ export class Project {
           "x-philia": {
             title: "异常崩溃自动重启守护",
             widget: "checkbox",
-            order: 15,
+            order: 16,
           },
         },
         alert_webhook_url: {
@@ -190,7 +205,7 @@ export class Project {
             widget: "text",
             secret: true,
             omitIfEmpty: true,
-            order: 16,
+            order: 17,
           },
         },
         plugin_registry_url: {
@@ -201,7 +216,7 @@ export class Project {
             title: "远程插件市场索引 URL (可选)",
             widget: "text",
             omitIfEmpty: true,
-            order: 17,
+            order: 18,
           },
         },
         session_ttl_hours: {
@@ -213,7 +228,7 @@ export class Project {
           "x-philia": {
             title: "会话有效期（小时）",
             widget: "number",
-            order: 18,
+            order: 19,
           },
         },
       },
@@ -272,6 +287,7 @@ export class Project {
       host: this.config.host,
       port: this.config.port,
       token: this.config.access_token,
+      viewerToken: this.config.viewer_token,
       configPath: hasLocalCfg ? localCfgFile : undefined,
       selfProjectKey,
       trustProxy: this.config.trust_proxy,

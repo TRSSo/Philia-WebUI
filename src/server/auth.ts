@@ -83,6 +83,25 @@ export class AuthController {
     this.auditPath = Path.join(Path.dirname(this.configPath), "audit.jsonl")
   }
 
+  private async saveConfigToDisk(): Promise<void> {
+    let diskCfg: Record<string, unknown> = {}
+    if (fss.existsSync(this.configPath)) {
+      try {
+        const parsed = YAML.parse(await fs.readFile(this.configPath, "utf8"))
+        if (parsed && typeof parsed === "object") diskCfg = parsed
+      } catch {}
+    }
+    const merged: Record<string, unknown> = {
+      ...diskCfg,
+      ...this.config,
+    }
+    if (!this.config.viewer_token) delete merged.viewer_token
+    if (!this.config.public_url) delete merged.public_url
+    if (!this.config.alert_webhook_url) delete merged.alert_webhook_url
+    if (!this.config.plugin_registry_url) delete merged.plugin_registry_url
+    await writeYamlAtomicPreservingComments(this.configPath, merged)
+  }
+
   async init(): Promise<WebUiServerConfig> {
     let diskCfg: Partial<WebUiServerConfig> = {}
     if (fss.existsSync(this.configPath)) {
@@ -280,6 +299,7 @@ export class AuthController {
       ...diskCfg,
       ...this.config,
     }
+    if (!this.config.viewer_token) delete merged.viewer_token
     if (!this.config.public_url) delete merged.public_url
     if (!this.config.alert_webhook_url) delete merged.alert_webhook_url
     if (!this.config.plugin_registry_url) delete merged.plugin_registry_url
@@ -362,29 +382,62 @@ export class AuthController {
     return null
   }
 
+  private revokeViewerSessions(): number {
+    let revoked = 0
+    for (const [hash, rec] of this.sessions.entries()) {
+      if (rec.role === "viewer") {
+        this.sessions.delete(hash)
+        revoked++
+      }
+    }
+    if (revoked > 0) this.persistSessions()
+    return revoked
+  }
+
+  getViewerTokenStatus(): { enabled: boolean } {
+    return { enabled: Boolean(this.config.viewer_token) }
+  }
+
   async rotateToken(newToken?: string): Promise<{ token: string; revokedCount: number }> {
     const trimmed = typeof newToken === "string" ? newToken.trim() : ""
     if (trimmed && trimmed.length < 8) {
       throw Error("自定义访问密钥长度至少为 8 位")
     }
     const nextToken = trimmed || crypto.randomBytes(32).toString("base64url")
+    if (this.verifyViewerToken(nextToken)) {
+      throw Error("管理员访问密钥不能与当前只读分享密码相同")
+    }
     const revokedCount = this.sessions.size
     this.config.access_token = nextToken
     this.sessions.clear()
     this.persistSessions()
 
-    let diskCfg: Record<string, unknown> = {}
-    if (fss.existsSync(this.configPath)) {
-      try {
-        const parsed = YAML.parse(await fs.readFile(this.configPath, "utf8"))
-        if (parsed && typeof parsed === "object") diskCfg = parsed
-      } catch {}
-    }
-    await writeYamlAtomicPreservingComments(this.configPath, {
-      ...diskCfg,
-      ...this.config,
-    })
+    await this.saveConfigToDisk()
     return { token: nextToken, revokedCount }
+  }
+
+  async updateViewerToken(
+    opts: { newToken?: string; enabled?: boolean } = {},
+  ): Promise<{ enabled: boolean; token?: string; revokedCount: number }> {
+    if (opts.enabled === false) {
+      delete this.config.viewer_token
+      const revokedCount = this.revokeViewerSessions()
+      await this.saveConfigToDisk()
+      return { enabled: false, revokedCount }
+    }
+
+    const trimmed = typeof opts.newToken === "string" ? opts.newToken.trim() : ""
+    if (trimmed && trimmed.length < 8) {
+      throw Error("自定义只读分享密码长度至少为 8 位")
+    }
+    const nextToken = trimmed || crypto.randomBytes(24).toString("base64url")
+    if (this.verifyToken(nextToken)) {
+      throw Error("只读分享密码不能与管理员访问密钥相同")
+    }
+    this.config.viewer_token = nextToken
+    const revokedCount = this.revokeViewerSessions()
+    await this.saveConfigToDisk()
+    return { enabled: true, token: nextToken, revokedCount }
   }
 
   checkRateLimit(ip: string): boolean {
