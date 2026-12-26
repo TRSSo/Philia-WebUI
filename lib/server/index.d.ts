@@ -5,6 +5,7 @@ export interface StartWebUiOptions {
     host?: string;
     port?: number;
     token?: string;
+    viewerToken?: string;
     staticDir?: string;
     configPath?: string;
     selfProjectKey?: string;

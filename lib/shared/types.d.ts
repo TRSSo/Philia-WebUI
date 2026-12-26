@@ -24,6 +24,26 @@ export interface ProjectMetricsDto {
     inboundEvents: number;
     apiCalls: number;
 }
+export interface MetricsHistoryPointDto {
+    ts: number;
+    rssBytes?: number;
+    cpuPercent?: number;
+    mps: number;
+    inboundEvents: number;
+    apiCalls: number;
+    errorPackets: number;
+    p95RpcMs?: number;
+}
+export type AuthRole = "admin" | "viewer";
+export interface AuditLogEntryDto {
+    ts: number;
+    ip: string;
+    role: AuthRole;
+    method: string;
+    path: string;
+    status: number;
+    detail?: string;
+}
 export interface RpcPacketEventDto {
     projectKey: string;
     id: string;

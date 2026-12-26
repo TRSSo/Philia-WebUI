@@ -1,5 +1,5 @@
 import { type PhiliaOptionItem } from "../shared/schema.js";
-import type { LogFileCategoryDto, LoggerEventDto, NoticeDto, PluginMarketCatalogItemDto, PluginSummaryDto, ProjectConfigResponseDto, ProjectKind, ProjectMetricsDto, ProjectSummaryDto, ProjectTemplateDto, SchemaBundleDto, SubPluginInfoDto, TopologyGraphDto, TtyModeConfig, TtySegmentInput, TtySimulateEventInput, TtyStateDto, TtyTargetOptionDto, WorkspaceBackupBundleDto, WsServerFrame } from "../shared/types.js";
+import type { LogFileCategoryDto, LoggerEventDto, MetricsHistoryPointDto, NoticeDto, PluginMarketCatalogItemDto, PluginSummaryDto, ProjectConfigResponseDto, ProjectKind, ProjectMetricsDto, ProjectSummaryDto, ProjectTemplateDto, SchemaBundleDto, SubPluginInfoDto, TopologyGraphDto, TtyModeConfig, TtySegmentInput, TtySimulateEventInput, TtyStateDto, TtyTargetOptionDto, WorkspaceBackupBundleDto, WsServerFrame } from "../shared/types.js";
 import { type HostPhiliaModules } from "./host-bridge.js";
 export declare class WorkspaceCoordinator {
     workspaceRoot: string;
@@ -12,6 +12,7 @@ export declare class WorkspaceCoordinator {
     private packetBatchBuffers;
     private packetFlushTimer?;
     private pollTimer?;
+    private metricsTimer?;
     private zstdActiveCount;
     readonly selfProjectKey?: string;
     autoRestart: boolean;
@@ -71,6 +72,7 @@ export declare class WorkspaceCoordinator {
     unsubscribeProjectPackets(projectKey: string): Promise<void>;
     private sampleRuntimeMetrics;
     getProjectMetrics(kind: ProjectKind, instanceName: string): Promise<ProjectMetricsDto | null>;
+    getProjectMetricsHistory(kind: ProjectKind, instanceName: string, windowKey?: "15m" | "1h"): MetricsHistoryPointDto[];
     private readRawConfigObj;
     private findLocalPluginManifest;
     syncAllProjects(): Promise<ProjectSummaryDto[]>;
@@ -167,9 +169,31 @@ export declare class WorkspaceCoordinator {
         branch: string;
         plugins: PluginSummaryDto[];
     }>;
-    updateGitPlugin(name: string): Promise<{
+    private findPluginDir;
+    private isGitWorkingTreeDirty;
+    checkPluginUpdate(name: string): Promise<{
+        branch?: string;
+        localCommit?: string;
+        remoteCommit?: string;
+        updateAvailable: boolean;
+        dirty: boolean;
+    }>;
+    updateGitPlugin(name: string, opts?: {
+        resetToRemote?: boolean;
+        build?: boolean;
+    }): Promise<{
+        prevCommit?: string;
         branch?: string;
         commit?: string;
+        resetPerformed?: boolean;
+        built?: boolean;
+        plugins: PluginSummaryDto[];
+    }>;
+    uninstallPlugin(name: string, opts?: {
+        force?: boolean;
+    }): Promise<{
+        removed: string;
+        referencingProjects: string[];
         plugins: PluginSummaryDto[];
     }>;
     scaffoldPlugin(opts: {
