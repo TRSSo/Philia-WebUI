@@ -287,7 +287,7 @@ export function App() {
                 <Button
                   size="sm"
                   variant="ghost"
-                  title="轮换访问密钥"
+                  title="访问密钥与只读分享密码"
                   onClick={() => setTokenModalOpen(true)}
                 >
                   <KeyRound className="w-4 h-4" />
@@ -528,9 +528,17 @@ function WebUiSettingsModal({ onClose }: { onClose: () => void }) {
 }
 
 function RotateTokenModal({ onClose }: { onClose: () => void }) {
+  const queryClient = useQueryClient()
   const pushToast = useUiStore(s => s.pushToast)
   const [customToken, setCustomToken] = useState("")
   const [rotatedToken, setRotatedToken] = useState<string | null>(null)
+  const [customViewerToken, setCustomViewerToken] = useState("")
+  const [updatedViewerToken, setUpdatedViewerToken] = useState<string | null>(null)
+
+  const viewerStatusQuery = useQuery({
+    queryKey: ["viewer-token-status"],
+    queryFn: () => api.getViewerTokenStatus(),
+  })
 
   const rotateMutation = useMutation({
     mutationFn: () => api.rotateToken(customToken.trim() || undefined),
@@ -539,7 +547,7 @@ function RotateTokenModal({ onClose }: { onClose: () => void }) {
       setCustomToken("")
       pushToast({
         tone: "success",
-        title: "访问密钥已更新",
+        title: "管理员访问密钥已更新",
         detail: `已吊销 ${res.revokedSessions} 个旧会话，当前设备已自动续签`,
       })
     },
@@ -548,52 +556,166 @@ function RotateTokenModal({ onClose }: { onClose: () => void }) {
     },
   })
 
+  const saveViewerMutation = useMutation({
+    mutationFn: () =>
+      api.updateViewerToken({
+        enabled: true,
+        newToken: customViewerToken.trim() || undefined,
+      }),
+    onSuccess: res => {
+      setUpdatedViewerToken(res.token ?? null)
+      setCustomViewerToken("")
+      queryClient.invalidateQueries({ queryKey: ["viewer-token-status"] })
+      pushToast({
+        tone: "success",
+        title: "只读分享密码已生效",
+        detail:
+          res.revokedSessions > 0
+            ? `已吊销 ${res.revokedSessions} 个旧访客会话，无需重启即可使用`
+            : "他人使用该密码登录时仅可只读查看面板，无需重启",
+      })
+    },
+    onError: err => {
+      pushToast({ tone: "error", title: "设置只读密码失败", detail: (err as Error).message })
+    },
+  })
+
+  const disableViewerMutation = useMutation({
+    mutationFn: () => api.updateViewerToken({ enabled: false }),
+    onSuccess: res => {
+      setUpdatedViewerToken(null)
+      setCustomViewerToken("")
+      queryClient.invalidateQueries({ queryKey: ["viewer-token-status"] })
+      pushToast({
+        tone: "info",
+        title: "已关闭只读分享密码",
+        detail:
+          res.revokedSessions > 0
+            ? `已立即吊销 ${res.revokedSessions} 个在线访客会话`
+            : "只读访客入口已关闭",
+      })
+    },
+    onError: err => {
+      pushToast({ tone: "error", title: "关闭只读密码失败", detail: (err as Error).message })
+    },
+  })
+
+  const viewerEnabled = Boolean(viewerStatusQuery.data?.enabled)
+  const viewerShareUrl =
+    updatedViewerToken && typeof window !== "undefined"
+      ? `${window.location.origin}/?token=${encodeURIComponent(updatedViewerToken)}`
+      : null
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-      <Card className="w-full max-w-md p-5 space-y-4">
+      <Card className="w-full max-w-lg p-5 space-y-5 max-h-[90vh] overflow-y-auto">
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-semibold flex items-center gap-2">
             <KeyRound className="w-4 h-4 text-indigo-500" />
-            轮换访问密钥 (Access Token)
+            访问密钥与只读分享密码
           </h2>
           <Button size="xs" variant="ghost" onClick={onClose}>
             关闭
           </Button>
         </div>
 
-        <p className="text-xs text-zinc-500 dark:text-zinc-400">
-          留空将自动生成新的高强度随机密钥；填写自定义密钥时长度需不少于 8
-          位。更新后其他设备的登录会话将被立即吊销。
-        </p>
-
-        <Input
-          type="password"
-          placeholder="自定义新密钥 (留空则随机生成)..."
-          value={customToken}
-          onChange={e => setCustomToken(e.target.value)}
-        />
-
-        {rotatedToken && (
-          <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 space-y-1.5">
-            <div className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
-              新密钥已生效（请妥善保存）：
-            </div>
-            <code className="block text-xs font-mono break-all select-all">{rotatedToken}</code>
+        <div className="space-y-3">
+          <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">
+            1. 管理员登录密钥 (access_token)
           </div>
-        )}
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">
+            拥有全部管理权限。填写自定义密钥时长度需不少于 8
+            位，留空则自动生成高强度随机密钥；更新后其他设备会话将立即下线。
+          </p>
+          <div className="flex gap-2">
+            <Input
+              type="password"
+              placeholder="自定义管理员新密码 (至少 8 位，留空随机生成)..."
+              value={customToken}
+              onChange={e => setCustomToken(e.target.value)}
+            />
+            <Button
+              size="sm"
+              variant="primary"
+              className="shrink-0"
+              loading={rotateMutation.isPending}
+              onClick={() => rotateMutation.mutate()}
+            >
+              更新管理员密钥
+            </Button>
+          </div>
+          {rotatedToken && (
+            <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 space-y-1.5">
+              <div className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                新管理员密钥已生效（请妥善保存）：
+              </div>
+              <code className="block text-xs font-mono break-all select-all">{rotatedToken}</code>
+            </div>
+          )}
+        </div>
 
-        <div className="flex justify-end gap-2">
-          <Button size="sm" variant="outline" onClick={onClose}>
-            取消
-          </Button>
-          <Button
-            size="sm"
-            variant="primary"
-            loading={rotateMutation.isPending}
-            onClick={() => rotateMutation.mutate()}
-          >
-            立即更新密钥
-          </Button>
+        <div className="border-t border-zinc-200 dark:border-zinc-800 pt-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">
+              2. 状态面板只读分享密码 (viewer_token)
+            </div>
+            {viewerEnabled ? (
+              <Badge tone="emerald">已开启</Badge>
+            ) : (
+              <Badge tone="neutral">未开启</Badge>
+            )}
+          </div>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">
+            把面板分享给群管或朋友看在线状态时使用：对方登录后只能查看概览、连接拓扑与脱敏状态，无法修改配置、启停或删除任何项目，保存后立即生效无需重启。
+          </p>
+          <div className="flex flex-wrap sm:flex-nowrap gap-2">
+            <Input
+              type="password"
+              placeholder="自定义只读密码 (至少 8 位，留空随机生成)..."
+              value={customViewerToken}
+              onChange={e => setCustomViewerToken(e.target.value)}
+            />
+            <Button
+              size="sm"
+              variant="secondary"
+              className="shrink-0"
+              loading={saveViewerMutation.isPending}
+              onClick={() => saveViewerMutation.mutate()}
+            >
+              {viewerEnabled ? "更换只读密码" : "开启只读密码"}
+            </Button>
+            {viewerEnabled && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="shrink-0 text-rose-600 dark:text-rose-400"
+                loading={disableViewerMutation.isPending}
+                onClick={() => disableViewerMutation.mutate()}
+              >
+                关闭分享
+              </Button>
+            )}
+          </div>
+          {updatedViewerToken && (
+            <div className="rounded-lg border border-indigo-500/40 bg-indigo-500/10 p-3 space-y-2">
+              <div className="text-xs font-medium text-indigo-600 dark:text-indigo-400">
+                新只读分享密码已生效（当前管理会话不受影响）：
+              </div>
+              <code className="block text-xs font-mono break-all select-all">
+                {updatedViewerToken}
+              </code>
+              {viewerShareUrl && (
+                <div className="pt-1 border-t border-indigo-500/20 space-y-1">
+                  <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    免输密码一键只读访问链接：
+                  </div>
+                  <code className="block text-[11px] font-mono break-all select-all">
+                    {viewerShareUrl}
+                  </code>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </Card>
     </div>
@@ -1102,7 +1224,7 @@ function LoginScreen({ onSuccess }: { onSuccess: (role?: AuthRole) => void }) {
             </label>
             <Input
               type="password"
-              placeholder="粘贴 access_token..."
+              placeholder="粘贴管理员密钥或只读分享密码..."
               value={token}
               onChange={e => setToken(e.target.value)}
             />

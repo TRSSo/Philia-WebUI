@@ -91,6 +91,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify(newToken ? { newToken } : {}),
     }),
+  getViewerTokenStatus: () =>
+    requestJson<{ ok: true; enabled: boolean }>("/api/v1/auth/viewer-token"),
+  updateViewerToken: (payload: { newToken?: string; enabled?: boolean }) =>
+    requestJson<{ ok: true; enabled: boolean; token?: string; revokedSessions: number }>(
+      "/api/v1/auth/viewer-token",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
   getAuditLogs: async (limit = 200) =>
     (await requestJson<{ ok: true; entries: AuditLogEntryDto[] }>(`/api/v1/audit?limit=${limit}`))
       .entries,
