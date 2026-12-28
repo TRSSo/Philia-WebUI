@@ -353,6 +353,8 @@ test("plugin market merges remote registry catalog and filters by runtime and ke
     assert.ok(names.includes("Yunzai-Philia-Plugin"))
     assert.ok(names.includes("Philia-App-Template"))
     assert.ok(names.includes("philia-rs-app-template"))
+    assert.ok(names.includes("Philia-App-Yunzai"))
+    assert.ok(names.includes("philia-rs-app-gscore"))
     assert.ok(names.includes("Philia-WebUI"))
     assert.ok(names.includes("ai-chat-plugin"))
     assert.ok(names.includes("Philia-Custom-Bridge"))
@@ -366,8 +368,17 @@ test("plugin market merges remote registry catalog and filters by runtime and ke
     const searchRes = await (
       await fetch(`${srv.url}/api/v1/plugins/market?q=yunzai`, { headers: authHeaders })
     ).json()
-    assert.equal(searchRes.catalog.length, 1)
-    assert.equal(searchRes.catalog[0].name, "Yunzai-Philia-Plugin")
+    assert.equal(searchRes.catalog.length, 2)
+    assert.deepEqual(searchRes.catalog.map(x => x.name).sort(), [
+      "Philia-App-Yunzai",
+      "Yunzai-Philia-Plugin",
+    ])
+
+    const appYunzaiRes = await (
+      await fetch(`${srv.url}/api/v1/plugins/market?q=yunzai&kind=app`, { headers: authHeaders })
+    ).json()
+    assert.equal(appYunzaiRes.catalog.length, 1)
+    assert.equal(appYunzaiRes.catalog[0].name, "Philia-App-Yunzai")
   } finally {
     await srv.close()
     await new Promise(resolve => regServer.close(resolve))

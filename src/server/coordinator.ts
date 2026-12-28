@@ -104,6 +104,15 @@ const OFFICIAL_PLUGIN_MARKET: Array<Omit<PluginMarketCatalogItemDto, "installed"
     official: true,
   },
   {
+    id: "Philia-App-Yunzai",
+    name: "Philia-App-Yunzai",
+    repoUrl: "https://github.com/TRSSo/Philia-App-Yunzai.git",
+    runtime: "typescript",
+    kinds: ["app"],
+    description: "TRSS-Yunzai 云崽桥接与托管器，支持一键自动安装守护或连接外部 Yunzai",
+    official: true,
+  },
+  {
     id: "philia-rs-app-gscore",
     name: "philia-rs-app-gscore",
     repoUrl: "https://github.com/TRSSo/philia-rs-app-gscore",
@@ -2612,6 +2621,7 @@ export class WorkspaceCoordinator {
 
   async listPluginMarket(filter?: {
     runtime?: "typescript" | "rust"
+    kind?: "impl" | "app"
     q?: string
   }): Promise<PluginMarketCatalogItemDto[]> {
     const [installed, remoteItems] = await Promise.all([
@@ -2635,6 +2645,7 @@ export class WorkspaceCoordinator {
     const out: PluginMarketCatalogItemDto[] = []
     for (const item of mergedMap.values()) {
       if (filter?.runtime && item.runtime !== filter.runtime) continue
+      if (filter?.kind && !item.kinds.includes(filter.kind)) continue
       if (keyword) {
         const hay = `${item.id} ${item.name} ${item.description} ${item.repoUrl}`.toLowerCase()
         if (!hay.includes(keyword)) continue
