@@ -157,6 +157,7 @@ export declare class WorkspaceCoordinator {
     private fetchRemotePluginRegistry;
     listPluginMarket(filter?: {
         runtime?: "typescript" | "rust";
+        kind?: "impl" | "app";
         q?: string;
     }): Promise<PluginMarketCatalogItemDto[]>;
     private validateGitRepoUrl;
