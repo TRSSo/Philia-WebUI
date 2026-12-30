@@ -681,8 +681,7 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     const runtime =
       runtimeParam === "typescript" || runtimeParam === "rust" ? runtimeParam : undefined
     const kindParam = c.req.query("kind")?.toLowerCase()
-    const kind: ProjectKind | undefined =
-      kindParam === "impl" || kindParam === "app" ? kindParam : undefined
+    const kind = kindParam === "impl" || kindParam === "app" ? kindParam : undefined
     const q = c.req.query("q")?.trim() || undefined
     const catalog = await coordinator.listPluginMarket({ runtime, kind, q })
     return c.json({
