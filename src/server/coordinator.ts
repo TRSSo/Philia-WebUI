@@ -51,6 +51,7 @@ import type {
   WorkspaceBackupEntryDto,
   WsServerFrame,
 } from "../shared/types.js"
+import { assertSafeOutboundUrl, HttpError } from "./auth.js"
 import {
   computeOverlongUdsCandidates,
   connectManagerRpc,
@@ -74,16 +75,45 @@ const OFFICIAL_PLUGIN_MARKET: Array<Omit<PluginMarketCatalogItemDto, "installed"
     repoUrl: "https://github.com/TRSSo/Philia-Impl-ICQQ.git",
     runtime: "typescript",
     kinds: ["impl"],
-    description: "ICQQ 协议实现端适配器，支持二维码、滑块验证与设备锁短信 Notice v2 交互登录",
+    description: "ICQQ 协议实现端适配器，支持二维码、滑块验证与设备锁短信交互通知登录",
     official: true,
   },
   {
-    id: "Yunzai-Philia-Plugin",
-    name: "Yunzai-Philia-Plugin",
-    repoUrl: "https://github.com/TRSSo/Yunzai-Philia-Plugin.git",
+    id: "Philia-Impl-QQBot",
+    name: "Philia-Impl-QQBot",
+    repoUrl: "https://github.com/TRSSo/Philia-Impl-QQBot.git",
     runtime: "typescript",
     kinds: ["impl"],
-    description: "Yunzai 生态桥接插件，将 Yunzai Bot 适配器无缝接入 Philia 协议网络",
+    description:
+      "腾讯 QQ 开放平台官方机器人原生实现端，支持 Webhook Ed25519 与 WebSocket 双模式，覆盖群聊、单聊与频道",
+    official: true,
+  },
+  {
+    id: "Philia-App-AI",
+    name: "Philia-App-AI",
+    repoUrl: "https://github.com/TRSSo/Philia-App-AI.git",
+    runtime: "typescript",
+    kinds: ["app"],
+    description:
+      "官方多模型智能体与跨插件能力编排插件，内置联网深读、定时提醒、多模态面板识图直发、四级隔离记忆与 MCP 网关",
+    official: true,
+  },
+  {
+    id: "Philia-App-Yunzai",
+    name: "Philia-App-Yunzai",
+    repoUrl: "https://github.com/TRSSo/Philia-App-Yunzai.git",
+    runtime: "typescript",
+    kinds: ["app"],
+    description: "TRSS-Yunzai 云崽桥接与托管器，支持一键自动安装守护或连接外部 Yunzai",
+    official: true,
+  },
+  {
+    id: "philia-rs-app-gscore",
+    name: "philia-rs-app-gscore",
+    repoUrl: "https://github.com/TRSSo/philia-rs-app-gscore.git",
+    runtime: "rust",
+    kinds: ["app"],
+    description: "GsCore 桥接与托管器，支持连接外部实例或一键自动安装守护",
     official: true,
   },
   {
@@ -105,34 +135,6 @@ const OFFICIAL_PLUGIN_MARKET: Array<Omit<PluginMarketCatalogItemDto, "installed"
     official: true,
   },
   {
-    id: "Philia-App-Yunzai",
-    name: "Philia-App-Yunzai",
-    repoUrl: "https://github.com/TRSSo/Philia-App-Yunzai.git",
-    runtime: "typescript",
-    kinds: ["app"],
-    description: "TRSS-Yunzai 云崽桥接与托管器，支持一键自动安装守护或连接外部 Yunzai",
-    official: true,
-  },
-  {
-    id: "philia-rs-app-gscore",
-    name: "philia-rs-app-gscore",
-    repoUrl: "https://github.com/TRSSo/philia-rs-app-gscore",
-    runtime: "rust",
-    kinds: ["app"],
-    description: "GsCore 早柚核心桥接与托管器，支持连接外部 GsCore 或一键自动安装托管",
-    official: true,
-  },
-  {
-    id: "Philia-App-AI",
-    name: "Philia-App-AI",
-    repoUrl: "https://github.com/TRSSo/Philia-App-AI.git",
-    runtime: "typescript",
-    kinds: ["app"],
-    description:
-      "官方多模型智能体与跨插件能力编排插件，内置四级隔离记忆、MCP 网关、零侵入面板捕获与落盘审批",
-    official: true,
-  },
-  {
     id: "Philia-WebUI",
     name: "Philia-WebUI",
     repoUrl: "https://github.com/TRSSo/Philia-WebUI.git",
@@ -141,16 +143,43 @@ const OFFICIAL_PLUGIN_MARKET: Array<Omit<PluginMarketCatalogItemDto, "installed"
     description: "Philia 通用聊天应用框架 WebUI 可视化管理控制台，支持多实例运维、拓扑与 PWA",
     official: true,
   },
-  {
-    id: "ai-chat-plugin",
-    name: "ai-chat-plugin",
-    repoUrl: "https://gitee.com/jd66666/ai-chat-plugin.git",
-    runtime: "typescript",
-    kinds: ["app"],
-    description: "通用 AI 对话插件，支持多模型接入、上下文会话与工具调用扩展",
-    official: true,
-  },
 ]
+
+function normalizeManifestKinds(rawTypeOrRole: unknown): ProjectKind[] {
+  const norm = String(rawTypeOrRole ?? "")
+    .trim()
+    .toLowerCase()
+  if (norm === "impl") return ["impl"]
+  if (norm === "both" || norm === "all" || norm === "app,impl" || norm === "impl,app") {
+    return ["impl", "app"]
+  }
+  return ["app"]
+}
+
+async function readPluginManifestFromDir(pDir: string): Promise<Record<string, any>> {
+  for (const name of ["philia.yml", "philia.yaml"]) {
+    const f = Path.join(pDir, name)
+    if (fss.existsSync(f)) {
+      const parsed = YAML.parse(await fs.readFile(f, "utf8").catch(() => ""))
+      if (parsed && typeof parsed === "object") return parsed
+    }
+  }
+  const jsonFile = Path.join(pDir, "philia.json")
+  if (fss.existsSync(jsonFile)) {
+    try {
+      const parsed = JSON.parse(await fs.readFile(jsonFile, "utf8"))
+      if (parsed && typeof parsed === "object") return parsed
+    } catch {}
+  }
+  const pkgFile = Path.join(pDir, "package.json")
+  if (fss.existsSync(pkgFile)) {
+    try {
+      const pkg = JSON.parse(await fs.readFile(pkgFile, "utf8"))
+      if (pkg?.philia && typeof pkg.philia === "object") return pkg.philia
+    } catch {}
+  }
+  return {}
+}
 
 const CRASH_LOOP_WINDOW_MS = 120_000
 const CRASH_LOOP_MAX_ATTEMPTS = 5
@@ -407,13 +436,15 @@ export class WorkspaceCoordinator {
       const timer = setTimeout(() => controller.abort(), 5000)
       timer.unref?.()
       try {
+        await assertSafeOutboundUrl(targetUrl, ["http:", "https:"], { resolveDns: true })
         if (isBark) {
           const cleanBase = targetUrl.replace(/\/+$/, "")
           const barkUrl = `${cleanBase}/${encodeURIComponent(payload.title)}/${encodeURIComponent(payload.body)}`
-          await fetch(barkUrl, { method: "GET", signal: controller.signal })
+          await fetch(barkUrl, { method: "GET", redirect: "manual", signal: controller.signal })
         } else {
           await fetch(targetUrl, {
             method: "POST",
+            redirect: "manual",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               event,
@@ -809,14 +840,22 @@ export class WorkspaceCoordinator {
     const safeName = assertSafeSegment(instanceName, "AI 实例名称")
     const cfgFile = Path.join(this.projectDir("app", safeName), "config.yml")
     if (!fss.existsSync(cfgFile)) {
-      throw Error(`未找到 AI 应用实例 App/${safeName}`)
+      throw new HttpError(404, `未找到 AI 应用实例 App/${safeName}`)
     }
     const rec = this.ensureRuntimeRecord("app", safeName)
     await this.attachManagerSocketIfRunning(rec)
     if (!rec.conn?.open) {
-      throw Error(`AI 实例 App/${safeName} 当前未运行，请先启动该实例`)
+      throw new HttpError(503, `AI 实例 App/${safeName} 当前未运行，请先启动该实例`)
     }
-    return rec.conn.call<T>(method, params)
+    try {
+      return await rec.conn.call<T>(method, params)
+    } catch (err) {
+      const msg = (err as Error)?.message ?? String(err)
+      if (/timeout/i.test(msg)) {
+        throw new HttpError(504, msg)
+      }
+      throw err
+    }
   }
 
   private async sampleRuntimeMetrics(
@@ -945,10 +984,7 @@ export class WorkspaceCoordinator {
       const pDir = Path.join(this.workspaceRoot, dirName, typeName)
       if (!fss.existsSync(pDir) || !fss.statSync(pDir).isDirectory()) continue
       const hasCargo = fss.existsSync(Path.join(pDir, "Cargo.toml"))
-      const manifestFile = Path.join(pDir, "philia.yml")
-      const manifest = fss.existsSync(manifestFile)
-        ? (YAML.parse(await fs.readFile(manifestFile, "utf8").catch(() => "")) ?? {})
-        : {}
+      const manifest = await readPluginManifestFromDir(pDir)
       return { dir: pDir, hasCargo, manifest }
     }
     return null
@@ -1846,7 +1882,22 @@ export class WorkspaceCoordinator {
         this.zstdActiveCount--
       }
     } else {
-      text = await fs.readFile(targetFile, "utf8")
+      const st = await fs.stat(targetFile)
+      const maxPlainBytes = 16 * 1024 * 1024
+      if (st.size > maxPlainBytes) {
+        const fh = await fs.open(targetFile, "r")
+        try {
+          const buf = Buffer.allocUnsafe(maxPlainBytes)
+          const { bytesRead } = await fh.read(buf, 0, maxPlainBytes, st.size - maxPlainBytes)
+          const slice = buf.subarray(0, bytesRead).toString("utf8")
+          const nl = slice.indexOf("\n")
+          text = nl >= 0 ? slice.slice(nl + 1) : slice
+        } finally {
+          await fh.close()
+        }
+      } else {
+        text = await fs.readFile(targetFile, "utf8")
+      }
     }
 
     const allLines = text.split(/\r?\n/)
@@ -1857,7 +1908,7 @@ export class WorkspaceCoordinator {
     return { content: sliced.join("\n"), truncated, totalLines }
   }
 
-  // ==================== Notices v2 ====================
+  // ==================== Interactive Notices ====================
 
   async listAllNotices(): Promise<NoticeDto[]> {
     const out: NoticeDto[] = []
@@ -2628,21 +2679,16 @@ export class WorkspaceCoordinator {
         if (!e.isDirectory() || e.name === "Philia-WebUI") continue
         const pDir = Path.join(root, e.name)
         const hasCargo = fss.existsSync(Path.join(pDir, "Cargo.toml"))
-        const manifestFile = Path.join(pDir, "philia.yml")
-        const manifest = fss.existsSync(manifestFile)
-          ? (YAML.parse(await fs.readFile(manifestFile, "utf8").catch(() => "")) ?? {})
-          : {}
+        const manifest = await readPluginManifestFromDir(pDir)
         const gitMeta = await this.inspectPluginGitMeta(pDir)
         out.push({
           name: e.name,
           sourceDir: dirName,
-          runtime: hasCargo || manifest.runtime === "rust" ? "rust" : "typescript",
-          kinds:
-            manifest.type === "impl"
-              ? ["impl"]
-              : manifest.type === "both"
-                ? ["impl", "app"]
-                : ["app"],
+          runtime:
+            hasCargo || String(manifest.runtime ?? "").toLowerCase() === "rust"
+              ? "rust"
+              : "typescript",
+          kinds: normalizeManifestKinds(manifest.type ?? manifest.role),
           built: hasCargo
             ? fss.existsSync(Path.join(pDir, "target", "release")) ||
               fss.existsSync(Path.join(pDir, "target", "debug"))
@@ -2677,7 +2723,11 @@ export class WorkspaceCoordinator {
       const timer = setTimeout(() => controller.abort(), 5000)
       timer.unref?.()
       try {
+        await assertSafeOutboundUrl(this.pluginRegistryUrl, ["http:", "https:"], {
+          resolveDns: true,
+        })
         const res = await fetch(this.pluginRegistryUrl, {
+          redirect: "manual",
           headers: { Accept: "application/json" },
           signal: controller.signal,
         })
@@ -3020,8 +3070,11 @@ export class WorkspaceCoordinator {
       await fs.mkdir(Path.join(targetDir, "src"), { recursive: true })
       await writeYamlAtomicPreservingComments(Path.join(targetDir, "philia.yml"), {
         name: safeName,
+        displayName: safeName,
         runtime: opts.runtime,
         type: "app",
+        role: "app",
+        ...(opts.runtime === "typescript" ? { entry: "./lib/app.js" } : {}),
         desc: `${safeName} plugin`,
       })
     }
@@ -3896,13 +3949,25 @@ function writeRedactedYamlPreview(rawText: string, redactedObj: Record<string, a
   try {
     const doc = YAML.parseDocument(rawText)
     if (doc.errors.length > 0) return YAML.stringify(redactedObj)
-    const syncSecrets = (cur: any, red: any, path: string[]) => {
-      if (!red || typeof red !== "object" || Array.isArray(red)) return
+    const syncSecrets = (cur: any, red: any, path: Array<string | number>) => {
+      if (!red || typeof red !== "object") return
+      if (Array.isArray(red)) {
+        for (let idx = 0; idx < red.length; idx++) {
+          const v = red[idx]
+          const nextPath = [...path, idx]
+          if (v === SECRET_MASK && cur?.[idx] !== undefined) {
+            doc.setIn(nextPath, SECRET_MASK)
+          } else if (v && typeof v === "object") {
+            syncSecrets(cur?.[idx], v, nextPath)
+          }
+        }
+        return
+      }
       for (const [k, v] of Object.entries(red)) {
         const nextPath = [...path, k]
         if (v === SECRET_MASK && cur?.[k] !== undefined) {
           doc.setIn(nextPath, SECRET_MASK)
-        } else if (v && typeof v === "object" && !Array.isArray(v)) {
+        } else if (v && typeof v === "object") {
           syncSecrets(cur?.[k], v, nextPath)
         }
       }

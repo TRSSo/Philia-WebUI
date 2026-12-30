@@ -9,6 +9,8 @@ import {
   buildDefaultFromSchema,
   clearSecretMasks,
   detectUnsupportedComplexSchema,
+  redactConfigSecrets,
+  restoreRedactedSecrets,
   SECRET_MASK,
 } from "../lib/shared/schema.js"
 
@@ -417,6 +419,154 @@ test("in-WebUI viewer_token endpoints hot-enable, rotate, support magic link, re
         !diskAfterDis.includes("viewer_token"),
         "viewer_token should be removed from config.yml",
       )
+    } finally {
+      await srv.close()
+    }
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test("redactConfigSecrets and restoreRedactedSecrets recurse into arrays, maps, and oneOf branches", () => {
+  const complexSchema = {
+    type: "object",
+    properties: {
+      providers: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            name: { type: "string" },
+            apiKey: { type: "string", "x-philia": { secret: true } },
+          },
+        },
+      },
+      webhooks: {
+        type: "object",
+        additionalProperties: {
+          type: "object",
+          properties: {
+            signingSecret: { type: "string", "x-philia": { widget: "password" } },
+          },
+        },
+      },
+      auth: {
+        oneOf: [
+          {
+            type: "object",
+            properties: {
+              bearerToken: { type: "string", "x-philia": { secret: true } },
+            },
+          },
+        ],
+      },
+    },
+  }
+
+  const diskConfig = {
+    providers: [
+      { name: "primary", apiKey: "sk-live-secret-1" },
+      { name: "backup", apiKey: "sk-live-secret-2" },
+    ],
+    webhooks: {
+      ops: { signingSecret: "whsec-ops-999" },
+    },
+    auth: { bearerToken: "tok-abc-123" },
+  }
+
+  const redacted = redactConfigSecrets(complexSchema, diskConfig)
+  assert.equal(redacted.providers[0].apiKey, SECRET_MASK)
+  assert.equal(redacted.providers[1].apiKey, SECRET_MASK)
+  assert.equal(redacted.webhooks.ops.signingSecret, SECRET_MASK)
+  assert.equal(redacted.auth.bearerToken, SECRET_MASK)
+
+  const edited = structuredClone(redacted)
+  edited.providers[1].apiKey = "sk-rotated-new"
+  const restored = restoreRedactedSecrets(complexSchema, edited, diskConfig)
+  assert.equal(restored.providers[0].apiKey, "sk-live-secret-1")
+  assert.equal(restored.providers[1].apiKey, "sk-rotated-new")
+  assert.equal(restored.webhooks.ops.signingSecret, "whsec-ops-999")
+  assert.equal(restored.auth.bearerToken, "tok-abc-123")
+})
+
+test("HttpError 404/503 AI status codes, IPv6 SSRF protection, malformed cookie tolerance, and manifest type normalization", async () => {
+  const ws = makeTempWorkspace()
+  try {
+    // Create a plugin using uppercase `type: Impl` (like Philia-Impl-ICQQ) and a stopped AI project
+    const icqqDir = path.join(ws, "plugin", "Mock-ICQQ")
+    fs.mkdirSync(icqqDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(icqqDir, "philia.yml"),
+      "name: ICQQ\ntype: Impl\ndesc: Mock uppercase Impl manifest\n",
+      "utf8",
+    )
+
+    const stoppedAiDir = path.join(ws, "Project", "App", "ai-stopped")
+    fs.mkdirSync(stoppedAiDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(stoppedAiDir, "config.yml"),
+      "id: 01JAISTOPPED00000000000000\nplugin: Philia-App-AI\n",
+      "utf8",
+    )
+
+    const srv = await startWebUiServer({
+      workspaceRoot: ws,
+      host: "127.0.0.1",
+      port: 0,
+      token: "hardening-admin-token-123",
+    })
+    try {
+      const authHeaders = {
+        Authorization: "Bearer hardening-admin-token-123",
+        "Content-Type": "application/json",
+      }
+
+      // 1. Malformed percent-encoded cookie does not throw URIError 500/400
+      const badCookieRes = await fetch(`${srv.url}/api/v1/auth/session`, {
+        headers: { Cookie: "philia_webui_sid=%E0%A4%A; malformed=%ZZ" },
+      })
+      assert.equal(badCookieRes.status, 200)
+      assert.equal((await badCookieRes.json()).authenticated, false)
+
+      // 2. Missing AI instance -> 404; Stopped AI instance -> 503
+      const missingAi = await fetch(`${srv.url}/api/v1/ai/nonexistent/overview`, {
+        headers: authHeaders,
+      })
+      assert.equal(missingAi.status, 404)
+
+      const stoppedAi = await fetch(`${srv.url}/api/v1/ai/ai-stopped/overview`, {
+        headers: authHeaders,
+      })
+      assert.equal(stoppedAi.status, 503)
+
+      // 3. IPv6-mapped, AWS IPv6, and Alibaba Cloud metadata URLs blocked on config/probe and PUT /settings
+      for (const badUrl of [
+        "http://[::ffff:a9fe:a9fe]/latest/meta-data/",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://100.100.100.200/latest/meta-data/",
+      ]) {
+        const probeRes = await fetch(`${srv.url}/api/v1/projects/app/ai-stopped/config/probe`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ targetUrl: badUrl }),
+        })
+        assert.equal(probeRes.status, 400, `Expected 400 blocking ${badUrl}`)
+      }
+
+      const badWebhookSettings = await fetch(`${srv.url}/api/v1/settings`, {
+        method: "PUT",
+        headers: authHeaders,
+        body: JSON.stringify({ alert_webhook_url: "http://169.254.169.254/hook" }),
+      })
+      assert.equal(badWebhookSettings.status, 400)
+
+      // 4. Uppercase `type: Impl` plugin recognized as ["impl"]
+      const pluginsRes = await (
+        await fetch(`${srv.url}/api/v1/plugins`, { headers: authHeaders })
+      ).json()
+      const mockIcqq = pluginsRes.plugins.find(p => p.name === "Mock-ICQQ")
+      assert.ok(mockIcqq, "Expected Mock-ICQQ in plugin list")
+      assert.deepEqual(mockIcqq.kinds, ["impl"])
     } finally {
       await srv.close()
     }

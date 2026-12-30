@@ -16,7 +16,7 @@ const PKG_ROOT = Path.resolve(__dirname, "..")
 const HOST_PHILIA_CANDIDATE = Path.resolve(PKG_ROOT, "../Philia")
 const HAS_HOST_PHILIA = fss.existsSync(Path.join(HOST_PHILIA_CANDIDATE, "lib"))
 
-async function createLinkedWorkspace(prefix = "philia-webui-v3-") {
+async function createLinkedWorkspace(prefix = "philia-webui-tty-") {
   const wsDir = await fs.mkdtemp(Path.join(os.tmpdir(), prefix))
   if (HAS_HOST_PHILIA) {
     for (const item of ["lib", "node_modules", "package.json"]) {
@@ -569,7 +569,7 @@ test("Topology Graph synthesizes live external connected peers via ProjectManage
       process.chdir(prevCwd)
     }
 
-    // Connect an unmanaged external client (e.g. Yunzai-Philia-Plugin or standalone CLI)
+    // Connect an unmanaged external client (e.g. Philia-App-Yunzai or standalone CLI)
     externalClient = new PhiliaMod.Project(
       {
         name: "Philia",

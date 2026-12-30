@@ -7,6 +7,11 @@ import { pathToFileURL } from "node:url"
 import zlib from "node:zlib"
 import { ulid } from "ulid"
 
+const MAX_RPC_FRAME_BYTES = 32 * 1024 * 1024
+const HANDSHAKE_TIMEOUT_MS = 5_000
+const DEFAULT_CALL_TIMEOUT_MS = 8_000
+const MAX_ASYNC_DEADLINE_MS = 90_000
+
 export interface ManagerRpcConnection {
   readonly open: boolean
   call<T = any>(method: string, params?: unknown): Promise<T>
@@ -86,6 +91,10 @@ class StandaloneFrameDecoder {
   nextFrame(): Buffer | null {
     if (this.buf.length < 4) return null
     const bodyLen = this.buf.readUInt32BE(0)
+    if (bodyLen > MAX_RPC_FRAME_BYTES) {
+      this.buf = Buffer.alloc(0)
+      throw Error(`Manager RPC frame exceeds ${MAX_RPC_FRAME_BYTES} bytes`)
+    }
     if (this.buf.length < 4 + bodyLen) return null
     const out = this.buf.subarray(4, 4 + bodyLen)
     this.buf = this.buf.subarray(4 + bodyLen)
@@ -147,7 +156,11 @@ export async function connectManagerRpc(
     try {
       await client.connect(managerTarget, 0)
       const closeListeners: Array<() => void> = []
+      const prevClosedFn = client.closed_fn
       client.closed_fn = () => {
+        try {
+          prevClosedFn?.()
+        } catch {}
         for (const fn of closeListeners) fn()
       }
       return {
@@ -155,7 +168,19 @@ export async function connectManagerRpc(
           return Boolean(client.open)
         },
         call<T = any>(method: string, params?: unknown): Promise<T> {
-          return client.request(method, params)
+          if (!client.open) return Promise.reject(Error("Socket closed"))
+          let timer: NodeJS.Timeout | undefined
+          return Promise.race<T>([
+            client.request(method, params),
+            new Promise<T>((_, reject) => {
+              timer = setTimeout(() => {
+                reject(Error(`RPC timeout: ${method}`))
+              }, 15_000)
+              timer.unref?.()
+            }),
+          ]).finally(() => {
+            if (timer) clearTimeout(timer)
+          })
         },
         onPush(method: string, handler: (payload: any) => void) {
           client.handle.set(method, handler)
@@ -179,12 +204,19 @@ export async function connectManagerRpc(
   const tryConnect = (endpoint: string) =>
     new Promise<net.Socket>((resolve, reject) => {
       const sock = net.createConnection(endpoint)
+      const timer = setTimeout(() => {
+        sock.destroy()
+        reject(Error(`Manager socket connect timeout: ${endpoint}`))
+      }, 3_000)
+      timer.unref?.()
       const onErr = (err: Error) => {
+        clearTimeout(timer)
         sock.destroy()
         reject(err)
       }
       sock.once("error", onErr)
       sock.once("connect", () => {
+        clearTimeout(timer)
         sock.off("error", onErr)
         resolve(sock)
       })
@@ -210,15 +242,39 @@ export async function connectManagerRpc(
   const closeListeners: Array<() => void> = []
   const pending = new Map<
     string,
-    { resolve: (v: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }
+    {
+      resolve: (v: any) => void
+      reject: (e: Error) => void
+      timer: NodeJS.Timeout
+      deadlineMs: number
+    }
   >()
   let isOpen = true
 
+  const rejectAllPending = (reason: string) => {
+    for (const [, p] of pending) {
+      clearTimeout(p.timer)
+      p.reject(Error(reason))
+    }
+    pending.clear()
+  }
+
   const sendJsonCrc32Frame = (obj: unknown) => {
+    if (!isOpen || activeSock.destroyed) return
     activeSock.write(encodeJsonCrc32Frame(obj))
   }
 
   const handshakeDone = new Promise<void>((resolve, reject) => {
+    let gotPeerMeta = false
+    const hsTimer = setTimeout(() => {
+      if (!gotPeerMeta) {
+        isOpen = false
+        activeSock.destroy()
+        reject(Error("Manager socket handshake timeout"))
+      }
+    }, HANDSHAKE_TIMEOUT_MS)
+    hsTimer.unref?.()
+
     const meta = {
       version: 1,
       id: ulid(),
@@ -228,70 +284,89 @@ export async function connectManagerRpc(
     }
     sendJsonCrc32Frame(meta)
 
-    let gotPeerMeta = false
     activeSock.on("data", (chunk: Buffer) => {
-      decoder.push(chunk)
-      let frame: Buffer | null
-      while ((frame = decoder.nextFrame()) !== null) {
-        if (frame.length < 4) continue
-        const expectedCrc = frame.readUInt32BE(0)
-        const body = frame.subarray(4)
-        if (zlib.crc32(body) >>> 0 !== expectedCrc) continue
-        if (!gotPeerMeta) {
-          gotPeerMeta = true
-          resolve()
-          continue
-        }
-        let msg: any
-        try {
-          msg = JSON.parse(body.toString("utf8"))
-        } catch {
-          continue
-        }
-        if (msg.code === 0 && typeof msg.name === "string") {
-          const fn = pushHandlers.get(msg.name)
-          try {
-            const out = fn?.(msg.data)
-            sendJsonCrc32Frame({
-              id: msg.id,
-              code: 1,
-              ...(out !== undefined ? { data: out } : {}),
-            })
-          } catch (e) {
-            sendJsonCrc32Frame({
-              id: msg.id,
-              code: 3,
-              data: { name: "HandleError", message: (e as Error)?.message ?? String(e) },
-            })
+      try {
+        decoder.push(chunk)
+        let frame: Buffer | null
+        while ((frame = decoder.nextFrame()) !== null) {
+          if (frame.length < 4) continue
+          const expectedCrc = frame.readUInt32BE(0)
+          const body = frame.subarray(4)
+          if (zlib.crc32(body) >>> 0 !== expectedCrc) continue
+          if (!gotPeerMeta) {
+            gotPeerMeta = true
+            clearTimeout(hsTimer)
+            resolve()
+            continue
           }
-        } else if (msg.code === 1 && pending.has(msg.id)) {
-          const p = pending.get(msg.id)!
-          clearTimeout(p.timer)
-          pending.delete(msg.id)
-          p.resolve(msg.data)
-        } else if (msg.code === 2 && pending.has(msg.id)) {
-          const p = pending.get(msg.id)!
-          clearTimeout(p.timer)
-          p.timer = setTimeout(() => {
+          let msg: any
+          try {
+            msg = JSON.parse(body.toString("utf8"))
+          } catch {
+            continue
+          }
+          if (msg.code === 0 && typeof msg.name === "string") {
+            const fn = pushHandlers.get(msg.name)
+            try {
+              const out = fn?.(msg.data)
+              sendJsonCrc32Frame({
+                id: msg.id,
+                code: 1,
+                ...(out !== undefined ? { data: out } : {}),
+              })
+            } catch (e) {
+              sendJsonCrc32Frame({
+                id: msg.id,
+                code: 3,
+                data: { name: "HandleError", message: (e as Error)?.message ?? String(e) },
+              })
+            }
+          } else if (msg.code === 1 && pending.has(msg.id)) {
+            const p = pending.get(msg.id)!
+            clearTimeout(p.timer)
             pending.delete(msg.id)
-            p.reject(Error("RPC async timeout"))
-          }, 30000)
-        } else if (msg.code === 3 && pending.has(msg.id)) {
-          const p = pending.get(msg.id)!
-          clearTimeout(p.timer)
-          pending.delete(msg.id)
-          p.reject(Error(msg.data?.message ?? "RPC Error"))
+            p.resolve(msg.data)
+          } else if (msg.code === 2 && pending.has(msg.id)) {
+            const p = pending.get(msg.id)!
+            clearTimeout(p.timer)
+            const remaining = Math.max(1000, Math.min(30_000, p.deadlineMs - Date.now()))
+            p.timer = setTimeout(() => {
+              pending.delete(msg.id)
+              p.reject(Error("RPC async timeout"))
+            }, remaining)
+            p.timer.unref?.()
+          } else if (msg.code === 3 && pending.has(msg.id)) {
+            const p = pending.get(msg.id)!
+            clearTimeout(p.timer)
+            pending.delete(msg.id)
+            p.reject(Error(msg.data?.message ?? "RPC Error"))
+          }
         }
+      } catch (err) {
+        isOpen = false
+        clearTimeout(hsTimer)
+        activeSock.destroy()
+        if (!gotPeerMeta) reject(err as Error)
+        rejectAllPending((err as Error)?.message ?? "RPC frame decode error")
       }
     })
-    activeSock.once("error", reject)
-    activeSock.once("close", () => {
-      isOpen = false
-      for (const [, p] of pending) {
-        clearTimeout(p.timer)
-        p.reject(Error("Manager socket closed"))
+
+    // Persistent error listener prevents post-handshake EPIPE/ECONNRESET process crashes
+    activeSock.on("error", err => {
+      clearTimeout(hsTimer)
+      if (!gotPeerMeta) {
+        reject(err)
       }
-      pending.clear()
+      rejectAllPending(err.message || "Manager socket error")
+    })
+
+    activeSock.once("close", () => {
+      clearTimeout(hsTimer)
+      isOpen = false
+      if (!gotPeerMeta) {
+        reject(Error("Manager socket closed before handshake completed"))
+      }
+      rejectAllPending("Manager socket closed")
       for (const fn of closeListeners) fn()
     })
   })
@@ -306,11 +381,18 @@ export async function connectManagerRpc(
       if (!isOpen) return Promise.reject(Error("Socket closed"))
       const id = ulid()
       return new Promise<T>((resolve, reject) => {
+        const now = Date.now()
         const timer = setTimeout(() => {
           pending.delete(id)
           reject(Error(`RPC timeout: ${method}`))
-        }, 8000)
-        pending.set(id, { resolve, reject, timer })
+        }, DEFAULT_CALL_TIMEOUT_MS)
+        timer.unref?.()
+        pending.set(id, {
+          resolve,
+          reject,
+          timer,
+          deadlineMs: now + MAX_ASYNC_DEADLINE_MS,
+        })
         sendJsonCrc32Frame({
           id,
           code: 0,
@@ -336,6 +418,7 @@ export async function connectManagerRpc(
           activeSock.destroy()
           resolve()
         }, 500)
+        timer.unref?.()
         activeSock.once("close", () => {
           clearTimeout(timer)
           resolve()

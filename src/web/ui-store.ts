@@ -219,3 +219,24 @@ export const useUiStore = create<UiState>((set, get) => ({
 export function toProjectKey(kind: ProjectKind, instanceName: string): string {
   return `${kind === "impl" ? "Impl" : "App"}/${instanceName}`
 }
+
+export function parseProjectKey(key: string): SelectedProjectRef | null {
+  if (!key) return null
+  const slashIdx = key.indexOf("/")
+  if (slashIdx > 0) {
+    const rawKind = key.slice(0, slashIdx).toLowerCase()
+    const instanceName = key.slice(slashIdx + 1)
+    if ((rawKind === "impl" || rawKind === "app") && instanceName) {
+      return { kind: rawKind, instanceName }
+    }
+  }
+  const colonIdx = key.indexOf(":")
+  if (colonIdx > 0) {
+    const rawKind = key.slice(0, colonIdx).toLowerCase()
+    const instanceName = key.slice(colonIdx + 1)
+    if ((rawKind === "impl" || rawKind === "app") && instanceName) {
+      return { kind: rawKind, instanceName }
+    }
+  }
+  return null
+}

@@ -293,13 +293,13 @@ export function TopologyView() {
                       width={136}
                       height={24}
                       rx={12}
-                      className="fill-zinc-900 stroke-zinc-700 hover:stroke-emerald-400 transition"
+                      className="fill-white dark:fill-zinc-900 stroke-zinc-300 dark:stroke-zinc-700 hover:stroke-emerald-500 dark:hover:stroke-emerald-400 transition"
                     />
                     <text
                       x={labelX}
                       y={midY + 4}
                       textAnchor="middle"
-                      className="fill-zinc-200 text-[10px] font-mono"
+                      className="fill-zinc-700 dark:fill-zinc-200 text-[10px] font-mono"
                     >
                       {edge.transport} · {meta.label}
                     </text>

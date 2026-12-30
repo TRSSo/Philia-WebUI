@@ -1,5 +1,5 @@
 import { Search } from "lucide-react"
-import { useEffect, useMemo, useState } from "react"
+import { useMemo, useState } from "react"
 import { Dialog } from "./ui.js"
 import { useUiStore } from "./ui-store.js"
 
@@ -12,17 +12,6 @@ export function CommandPalette() {
   const toggleTheme = useUiStore(s => s.toggleTheme)
   const projects = useUiStore(s => s.projects)
   const [query, setQuery] = useState("")
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault()
-        setOpen(!useUiStore.getState().commandPaletteOpen)
-      }
-    }
-    window.addEventListener("keydown", onKeyDown)
-    return () => window.removeEventListener("keydown", onKeyDown)
-  }, [setOpen])
 
   const actions = useMemo(() => {
     const base = [
@@ -55,6 +44,11 @@ export function CommandPalette() {
         id: "nav-plugins",
         label: "前往：TS / Rust 插件工作区管理",
         run: () => setActiveTab("plugins"),
+      },
+      {
+        id: "nav-ai",
+        label: "前往：AI 智能体工作台",
+        run: () => setActiveTab("ai"),
       },
       {
         id: "new-impl",

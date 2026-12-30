@@ -172,15 +172,24 @@ export function getBySegments(root: unknown, segments: string[]): unknown {
 
 export function setBySegments(root: Record<string, any>, segments: string[], value: unknown): void {
   if (!segments.length) return
-  let cur: Record<string, any> = root
+  let cur: any = root
   for (let i = 0; i < segments.length - 1; i++) {
     const key = segments[i]
-    if (cur[key] === null || typeof cur[key] !== "object" || Array.isArray(cur[key])) {
-      cur[key] = {}
+    const nextSeg = segments[i + 1]
+    const nextIsArrayIdx = /^\d+$/.test(nextSeg)
+    if (Array.isArray(cur[key])) {
+      if (!nextIsArrayIdx) cur[key] = {}
+    } else if (cur[key] === null || typeof cur[key] !== "object") {
+      cur[key] = nextIsArrayIdx ? [] : {}
     }
     cur = cur[key]
   }
-  cur[segments[segments.length - 1]] = value
+  const lastKey = segments[segments.length - 1]
+  if (Array.isArray(cur) && /^\d+$/.test(lastKey)) {
+    cur[Number(lastKey)] = value
+  } else {
+    cur[lastKey] = value
+  }
 }
 
 export function deleteBySegments(root: Record<string, any>, segments: string[]): void {
@@ -422,9 +431,31 @@ export function redactConfigSecrets<T>(rootSchema: PhiliaJsonSchema, config: T):
       if (typeof val === "string" && val.length > 0) setBySegments(out, segs, SECRET_MASK)
       return
     }
-    if (target.properties && typeof val === "object") {
-      for (const [k, child] of Object.entries(target.properties)) {
-        walk(child, [...segs, k])
+    if (Array.isArray(val) && target.items) {
+      for (let idx = 0; idx < val.length; idx++) {
+        walk(target.items, [...segs, String(idx)])
+      }
+      return
+    }
+    if (typeof val === "object" && !Array.isArray(val)) {
+      if (target.properties) {
+        for (const [k, child] of Object.entries(target.properties)) {
+          walk(child, [...segs, k])
+        }
+      }
+      if (target.additionalProperties && typeof target.additionalProperties === "object") {
+        for (const k of Object.keys(val)) {
+          if (!target.properties?.[k]) {
+            walk(target.additionalProperties, [...segs, k])
+          }
+        }
+      }
+      for (const branch of [...(target.oneOf ?? []), ...(target.anyOf ?? [])]) {
+        if (branch.properties) {
+          for (const [k, child] of Object.entries(branch.properties)) {
+            if (k in val) walk(child, [...segs, k])
+          }
+        }
       }
     }
   }
@@ -451,9 +482,31 @@ export function restoreRedactedSecrets<T>(
       }
       return
     }
-    if (target.properties && val && typeof val === "object") {
-      for (const [k, child] of Object.entries(target.properties)) {
-        walk(child, [...segs, k])
+    if (Array.isArray(val) && target.items) {
+      for (let idx = 0; idx < val.length; idx++) {
+        walk(target.items, [...segs, String(idx)])
+      }
+      return
+    }
+    if (val && typeof val === "object" && !Array.isArray(val)) {
+      if (target.properties) {
+        for (const [k, child] of Object.entries(target.properties)) {
+          walk(child, [...segs, k])
+        }
+      }
+      if (target.additionalProperties && typeof target.additionalProperties === "object") {
+        for (const k of Object.keys(val)) {
+          if (!target.properties?.[k]) {
+            walk(target.additionalProperties, [...segs, k])
+          }
+        }
+      }
+      for (const branch of [...(target.oneOf ?? []), ...(target.anyOf ?? [])]) {
+        if (branch.properties) {
+          for (const [k, child] of Object.entries(branch.properties)) {
+            if (k in val) walk(child, [...segs, k])
+          }
+        }
       }
     }
   }

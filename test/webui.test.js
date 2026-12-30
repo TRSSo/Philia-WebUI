@@ -383,7 +383,7 @@ test("Host Philia Integration: Live Project Lifecycle, RUNNING_DIRTY detection, 
   assert.equal(liveProj3.state, "STOPPED")
 })
 
-test("Host Philia launchWebUi() plugin discovery, Standalone Socket v1 RPC & Notice v2 retryable auth flow", {
+test("Host Philia launchWebUi() plugin discovery, Standalone Socket v1 RPC & Interactive Notice retryable auth flow", {
   skip: !fss.existsSync(Path.join(HOST_PHILIA_CANDIDATE, "lib", "project", "webui.js")),
 }, async t => {
   const wsDir = await createTempWorkspace({ linkHostPhilia: true })
@@ -529,7 +529,7 @@ test("Observability, Live WS Packet Sniffer, Full-Event WebTTY Sandbox, Sub-Plug
     workspaceRoot: wsDir,
     host: "127.0.0.1",
     port: 0,
-    token: "v2-full-suite-token",
+    token: "test-full-suite-token",
   })
 
   const { Manager: ProjectManager } = await import(
@@ -549,7 +549,7 @@ test("Observability, Live WS Packet Sniffer, Full-Event WebTTY Sandbox, Sub-Plug
   })
 
   const authHeaders = {
-    authorization: "Bearer v2-full-suite-token",
+    authorization: "Bearer test-full-suite-token",
     "content-type": "application/json",
   }
 
@@ -722,7 +722,7 @@ test("Observability, Live WS Packet Sniffer, Full-Event WebTTY Sandbox, Sub-Plug
 
   await fs.writeFile(
     hotFile,
-    `export const demo = { plugin: { name: "hot-echo", desc: "v2-reloaded", priority: 50, command: [{ cmd: "/v2", fnc() {} }] } };\n`,
+    `export const demo = { plugin: { name: "hot-echo", desc: "hot-reloaded", priority: 50, command: [{ cmd: "/v2", fnc() {} }] } };\n`,
     "utf8",
   )
   const spReloaded = (
@@ -733,13 +733,13 @@ test("Observability, Live WS Packet Sniffer, Full-Event WebTTY Sandbox, Sub-Plug
       })
     ).json()
   ).subPlugins
-  assert.equal(spReloaded[0].desc, "v2-reloaded")
+  assert.equal(spReloaded[0].desc, "hot-reloaded")
 
   // Subscribe to WS live packet sniffer & verify secret redaction in packet_batch stream
   const capturedBatch = await new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${handle.port}/api/v1/ws`, {
       headers: {
-        authorization: "Bearer v2-full-suite-token",
+        authorization: "Bearer test-full-suite-token",
         origin: handle.url,
       },
     })
@@ -831,7 +831,7 @@ test("Observability, Live WS Packet Sniffer, Full-Event WebTTY Sandbox, Sub-Plug
       name: "Demo-Git-Plugin",
       runtime: "typescript",
       type: "app",
-      desc: "Git market v2",
+      desc: "Git market custom",
     }),
     "utf8",
   )
@@ -846,7 +846,7 @@ test("Observability, Live WS Packet Sniffer, Full-Event WebTTY Sandbox, Sub-Plug
   ).json()
   assert.equal(updateRes.ok, true)
   const updatedPlugin = updateRes.plugins.find(p => p.name === "Demo-Git-Plugin")
-  assert.equal(updatedPlugin.description, "Git market v2")
+  assert.equal(updatedPlugin.description, "Git market custom")
 
   // 4. Redacted Workspace Backup Export & Secret-Preserving Import
   await fetch(`${handle.url}/api/v1/projects`, {

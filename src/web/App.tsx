@@ -34,18 +34,32 @@ import type {
   WorkspaceBackupBundleDto,
 } from "../shared/types.js"
 import { api, setOnUnauthorized } from "./api.js"
-import { CommandPalette } from "./CommandPalette.js"
-import { ConfigWorkspace } from "./ConfigWorkspace.js"
-import { CreateProjectModal } from "./CreateProjectModal.js"
-import { LogConsole } from "./LogConsole.js"
-import { NoticeCenterOverlay } from "./NoticeCenter.js"
-import { PacketSnifferDrawer } from "./PacketSnifferDrawer.js"
-import { PluginManagerView } from "./PluginManagerView.js"
 
 const AiWorkspace = lazy(() => import("./AiWorkspace.js"))
+const CommandPalette = lazy(() =>
+  import("./CommandPalette.js").then(m => ({ default: m.CommandPalette })),
+)
+const ConfigWorkspace = lazy(() =>
+  import("./ConfigWorkspace.js").then(m => ({ default: m.ConfigWorkspace })),
+)
+const CreateProjectModal = lazy(() =>
+  import("./CreateProjectModal.js").then(m => ({ default: m.CreateProjectModal })),
+)
+const LogConsole = lazy(() => import("./LogConsole.js").then(m => ({ default: m.LogConsole })))
+const NoticeCenterOverlay = lazy(() =>
+  import("./NoticeCenter.js").then(m => ({ default: m.NoticeCenterOverlay })),
+)
+const PacketSnifferDrawer = lazy(() =>
+  import("./PacketSnifferDrawer.js").then(m => ({ default: m.PacketSnifferDrawer })),
+)
+const PluginManagerView = lazy(() =>
+  import("./PluginManagerView.js").then(m => ({ default: m.PluginManagerView })),
+)
+const TopologyView = lazy(() =>
+  import("./TopologyView.js").then(m => ({ default: m.TopologyView })),
+)
+const TtySandbox = lazy(() => import("./TtySandbox.js").then(m => ({ default: m.TtySandbox })))
 
-import { TopologyView } from "./TopologyView.js"
-import { TtySandbox } from "./TtySandbox.js"
 import {
   Badge,
   Button,
@@ -94,9 +108,14 @@ export function App() {
   const setActiveTab = useUiStore(s => s.setActiveTab)
   const wsConnected = useUiStore(s => s.wsConnected)
   const notices = useUiStore(s => s.notices)
+  const noticeDrawerOpen = useUiStore(s => s.noticeDrawerOpen)
+  const activeUrgentNoticeId = useUiStore(s => s.activeUrgentNoticeId)
   const setNoticeDrawerOpen = useUiStore(s => s.setNoticeDrawerOpen)
+  const commandPaletteOpen = useUiStore(s => s.commandPaletteOpen)
   const setCommandPaletteOpen = useUiStore(s => s.setCommandPaletteOpen)
+  const createModalOpen = useUiStore(s => s.createModalOpen)
   const openCreateModal = useUiStore(s => s.openCreateModal)
+  const snifferProjectKey = useUiStore(s => s.snifferProjectKey)
   const mobileSidebarOpen = useUiStore(s => s.mobileSidebarOpen)
   const setMobileSidebarOpen = useUiStore(s => s.setMobileSidebarOpen)
   const setProjects = useUiStore(s => s.setProjects)
@@ -140,6 +159,18 @@ export function App() {
       .catch(() => setAuthenticated(false))
     return () => setOnUnauthorized(null)
   }, [setAuthenticated])
+
+  useEffect(() => {
+    if (!authenticated) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault()
+        setCommandPaletteOpen(!useUiStore.getState().commandPaletteOpen)
+      }
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [authenticated, setCommandPaletteOpen])
 
   useEffect(() => {
     if (authenticated) {
@@ -285,7 +316,7 @@ export function App() {
             <Button size="sm" variant="outline" onClick={() => setCommandPaletteOpen(true)}>
               <Command className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">快捷指令</span>
-              <kbd className="text-[10px] font-mono opacity-70">⌘K</kbd>
+              <kbd className="hidden sm:inline text-[10px] font-mono opacity-70">⌘K</kbd>
             </Button>
 
             <Button
@@ -345,19 +376,20 @@ export function App() {
         </header>
 
         <main className="flex-1 p-4 pb-24 lg:p-6 lg:pb-6 max-w-[1440px] w-full mx-auto">
-          {activeTab === "overview" && <OverviewDashboard />}
-          {activeTab === "config" && <ConfigWorkspace />}
-          {activeTab === "topology" && <TopologyView />}
-          {activeTab === "logs" && <LogConsole />}
-          {activeTab === "tty" && <TtySandbox />}
-          {activeTab === "plugins" && <PluginManagerView />}
-          {activeTab === "ai" && (
+          {activeTab === "overview" ? (
+            <OverviewDashboard />
+          ) : (
             <Suspense
               fallback={
-                <div className="p-8 text-center text-xs text-zinc-500">正在加载 AI 工作台...</div>
+                <div className="p-8 text-center text-xs text-zinc-500">正在加载视图模块...</div>
               }
             >
-              <AiWorkspace />
+              {activeTab === "config" && <ConfigWorkspace />}
+              {activeTab === "topology" && <TopologyView />}
+              {activeTab === "logs" && <LogConsole />}
+              {activeTab === "tty" && <TtySandbox />}
+              {activeTab === "plugins" && <PluginManagerView />}
+              {activeTab === "ai" && <AiWorkspace />}
             </Suspense>
           )}
         </main>
@@ -368,7 +400,7 @@ export function App() {
         aria-label="移动端底部导航"
         className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-zinc-200 dark:border-zinc-800 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)]"
       >
-        <div className={`grid ${mobileNavItems.length === 7 ? "grid-cols-7" : "grid-cols-6"} h-14`}>
+        <div className="flex items-stretch overflow-x-auto h-14 px-1">
           {mobileNavItems.map(item => {
             const Icon = item.icon
             const active = activeTab === item.id
@@ -377,14 +409,14 @@ export function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition cursor-pointer ${
+                className={`min-w-[52px] flex-1 shrink-0 flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition cursor-pointer ${
                   active
                     ? "text-indigo-600 dark:text-indigo-400"
                     : "text-zinc-500 dark:text-zinc-400"
                 }`}
               >
                 <Icon className="w-4.5 h-4.5" />
-                <span>{item.label}</span>
+                <span className="truncate max-w-full px-0.5">{item.label}</span>
               </button>
             )
           })}
@@ -393,10 +425,12 @@ export function App() {
 
       {settingsModalOpen && <WebUiSettingsModal onClose={() => setSettingsModalOpen(false)} />}
       {tokenModalOpen && <RotateTokenModal onClose={() => setTokenModalOpen(false)} />}
-      <CreateProjectModal />
-      <NoticeCenterOverlay />
-      <PacketSnifferDrawer />
-      <CommandPalette />
+      <Suspense fallback={null}>
+        {createModalOpen && <CreateProjectModal />}
+        {(noticeDrawerOpen || Boolean(activeUrgentNoticeId)) && <NoticeCenterOverlay />}
+        {snifferProjectKey && <PacketSnifferDrawer />}
+        {commandPaletteOpen && <CommandPalette />}
+      </Suspense>
       <ToastViewport />
     </div>
   )
@@ -646,7 +680,7 @@ function RotateTokenModal({ onClose }: { onClose: () => void }) {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-      <Card className="w-full max-w-lg p-5 space-y-5 max-h-[90vh] overflow-y-auto">
+      <Card className="w-full max-w-lg p-5 space-y-5 max-h-[90dvh] overflow-y-auto">
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-semibold flex items-center gap-2">
             <KeyRound className="w-4 h-4 text-indigo-500" />
@@ -1154,7 +1188,7 @@ function ProjectSectionGrid({
                       ))}
                   </div>
 
-                  <div className="flex items-center gap-1">
+                  <div className="flex flex-wrap items-center gap-1">
                     {kind === "app" &&
                       (Boolean(p.capabilities?.includes("ai")) ||
                         p.typeName.toLowerCase() === "philia-app-ai") && (

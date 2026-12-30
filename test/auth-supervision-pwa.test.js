@@ -13,7 +13,7 @@ function extractCookie(setCookie) {
 }
 
 async function createTempWorkspace() {
-  const dir = await fs.mkdtemp(Path.join(os.tmpdir(), "philia-webui-v4-"))
+  const dir = await fs.mkdtemp(Path.join(os.tmpdir(), "philia-webui-auth-"))
   await fs.mkdir(Path.join(dir, "Project", "Impl"), { recursive: true })
   await fs.mkdir(Path.join(dir, "Project", "App"), { recursive: true })
   await fs.mkdir(Path.join(dir, "Project", "WebUI"), { recursive: true })
@@ -350,14 +350,29 @@ test("plugin market merges remote registry catalog and filters by runtime and ke
     ).json()
     const names = allRes.catalog.map(x => x.name)
     assert.ok(names.includes("Philia-Impl-ICQQ"))
-    assert.ok(names.includes("Yunzai-Philia-Plugin"))
+    assert.ok(names.includes("Philia-Impl-QQBot"))
+    assert.ok(names.includes("Philia-App-AI"))
     assert.ok(names.includes("Philia-App-Template"))
     assert.ok(names.includes("philia-rs-app-template"))
     assert.ok(names.includes("Philia-App-Yunzai"))
     assert.ok(names.includes("philia-rs-app-gscore"))
     assert.ok(names.includes("Philia-WebUI"))
-    assert.ok(names.includes("ai-chat-plugin"))
     assert.ok(names.includes("Philia-Custom-Bridge"))
+    const officialItems = allRes.catalog.filter(x => x.official)
+    assert.equal(officialItems.length, 8)
+    assert.ok(
+      officialItems.every(
+        x => x.repoUrl.startsWith("https://github.com/TRSSo/") && x.repoUrl.endsWith(".git"),
+      ),
+    )
+
+    const implRes = await (
+      await fetch(`${srv.url}/api/v1/plugins/market?kind=impl`, { headers: authHeaders })
+    ).json()
+    const implNames = implRes.catalog.map(x => x.name)
+    assert.ok(implNames.includes("Philia-Impl-ICQQ"))
+    assert.ok(implNames.includes("Philia-Impl-QQBot"))
+    assert.ok(implRes.catalog.every(x => x.kinds.includes("impl")))
 
     const rustRes = await (
       await fetch(`${srv.url}/api/v1/plugins/market?runtime=rust`, { headers: authHeaders })
@@ -368,11 +383,8 @@ test("plugin market merges remote registry catalog and filters by runtime and ke
     const searchRes = await (
       await fetch(`${srv.url}/api/v1/plugins/market?q=yunzai`, { headers: authHeaders })
     ).json()
-    assert.equal(searchRes.catalog.length, 2)
-    assert.deepEqual(searchRes.catalog.map(x => x.name).sort(), [
-      "Philia-App-Yunzai",
-      "Yunzai-Philia-Plugin",
-    ])
+    assert.equal(searchRes.catalog.length, 1)
+    assert.equal(searchRes.catalog[0].name, "Philia-App-Yunzai")
 
     const appYunzaiRes = await (
       await fetch(`${srv.url}/api/v1/plugins/market?q=yunzai&kind=app`, { headers: authHeaders })
