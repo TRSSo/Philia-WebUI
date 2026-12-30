@@ -291,7 +291,7 @@ function NoticeInteractionCard({
         </div>
       )}
 
-      {/* Plain v1/v2 Text Input or Info Dismissal */}
+      {/* Plain Text Input or Info Dismissal */}
       {(!payload || payload.kind === "text" || payload.kind === "info") && (
         <div className="space-y-2.5">
           {notice.input && payload?.kind !== "info" && (
@@ -359,7 +359,7 @@ export function NoticeCenterOverlay() {
       >
         <Dialog.Portal>
           <Dialog.Backdrop className="fixed inset-0 z-40 bg-black/60 backdrop-blur-xs" />
-          <Dialog.Popup className="fixed left-1/2 top-1/2 z-50 w-[92vw] max-w-lg -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 p-5 shadow-2xl space-y-4">
+          <Dialog.Popup className="fixed left-1/2 top-1/2 z-50 w-[92vw] max-w-lg max-h-[90dvh] overflow-y-auto -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 p-5 shadow-2xl space-y-4">
             <div className="flex items-center justify-between">
               <Dialog.Title className="text-base font-semibold flex items-center gap-2">
                 <ShieldAlert className="w-4 h-4 text-indigo-500" />

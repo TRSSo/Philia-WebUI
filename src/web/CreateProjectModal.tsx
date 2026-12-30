@@ -109,7 +109,7 @@ export function CreateProjectModal() {
     <Dialog.Root open={open} onOpenChange={v => !v && close()}>
       <Dialog.Portal>
         <Dialog.Backdrop className="fixed inset-0 z-40 bg-black/60 backdrop-blur-xs" />
-        <Dialog.Popup className="fixed left-1/2 top-1/2 z-50 w-[94vw] max-w-2xl max-h-[88vh] -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shadow-2xl flex flex-col overflow-hidden">
+        <Dialog.Popup className="fixed left-1/2 top-1/2 z-50 w-[94vw] max-w-2xl max-h-[88dvh] -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shadow-2xl flex flex-col overflow-hidden">
           <div className="px-5 py-4 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between">
             <Dialog.Title className="text-base font-semibold flex items-center gap-2">
               <PlusCircle className="w-4 h-4 text-indigo-500" />

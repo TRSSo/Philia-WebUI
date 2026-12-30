@@ -15,7 +15,7 @@ import type {
   WsClientFrame,
   WsServerFrame,
 } from "../shared/types.js"
-import { AuthController } from "./auth.js"
+import { AuthController, assertSafeOutboundUrl, HttpError } from "./auth.js"
 import { WorkspaceCoordinator } from "./coordinator.js"
 import { generatePwaIconPng, SERVICE_WORKER_JS } from "./pwa-assets.js"
 import { resolveConfinedPath } from "./yaml-store.js"
@@ -106,8 +106,22 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
 
   const app = new Hono()
 
+  const resolveClientIp = (c: any): string => {
+    const remoteAddr: string = c?.env?.incoming?.socket?.remoteAddress ?? "local"
+    if (auth.config.trust_proxy) {
+      return (
+        c.req.header("x-real-ip")?.trim() ||
+        c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
+        remoteAddr
+      )
+    }
+    return remoteAddr
+  }
+
   app.onError((err, c) => {
-    return c.json({ ok: false, error: err.message || "Internal Server Error" }, 400)
+    const status =
+      err instanceof HttpError ? (err.status as 400 | 401 | 403 | 404 | 502 | 503 | 504) : 400
+    return c.json({ ok: false, error: err.message || "Internal Server Error" }, status)
   })
 
   // PWA PNG icons & Service Worker
@@ -193,7 +207,7 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     if (c.req.method === "GET" && c.req.path === "/") {
       const urlToken = c.req.query("token")
       if (urlToken) {
-        const ip = c.req.header("x-real-ip") ?? "local"
+        const ip = resolveClientIp(c)
         if (!auth.checkRateLimit(ip)) {
           return c.text("Too Many Login Attempts", 429)
         }
@@ -214,24 +228,18 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
   })
 
   // Auth endpoints
-  app.get("/api/v1/auth/session", c => {
+  const handleSessionCheck = (c: any) => {
     const role = auth.getRequestRole({
       cookie: c.req.header("cookie"),
       authorization: c.req.header("authorization"),
     })
     return c.json({ ok: true, authenticated: role !== null, role })
-  })
-
-  app.get("/api/v1/auth/status", c => {
-    const role = auth.getRequestRole({
-      cookie: c.req.header("cookie"),
-      authorization: c.req.header("authorization"),
-    })
-    return c.json({ ok: true, authenticated: role !== null, role })
-  })
+  }
+  app.get("/api/v1/auth/session", handleSessionCheck)
+  app.get("/api/v1/auth/status", handleSessionCheck)
 
   app.post("/api/v1/auth/login", async c => {
-    const ip = c.req.header("x-real-ip") ?? "local"
+    const ip = resolveClientIp(c)
     if (!auth.checkRateLimit(ip)) {
       return c.json({ ok: false, error: "登录尝试过于频繁，请 1 分钟后再试" }, 429)
     }
@@ -266,7 +274,7 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     if (role !== "admin") return c.json({ ok: false, error: "Forbidden: 需要管理员权限" }, 403)
     const body = await c.req.json<{ newToken?: string }>().catch(() => ({ newToken: undefined }))
     const { token, revokedCount } = await auth.rotateToken(body.newToken)
-    const ip = c.req.header("x-real-ip") ?? "local"
+    const ip = resolveClientIp(c)
     const { sid, maxAgeSec } = auth.createSession(ip, "admin")
     const isHttps = auth.isSecureRequest({
       xForwardedProto: c.req.header("x-forwarded-proto"),
@@ -306,7 +314,7 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
       newToken: body.newToken,
       enabled: body.enabled,
     })
-    const ip = c.req.header("x-real-ip") ?? "local"
+    const ip = resolveClientIp(c)
     auth.appendAuditLog({
       ip,
       role: "admin",
@@ -347,7 +355,7 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
 
     if (isMutating) {
       auth.appendAuditLog({
-        ip: c.req.header("x-real-ip") ?? "local",
+        ip: resolveClientIp(c),
         role,
         method,
         path: c.req.path,
@@ -497,23 +505,9 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     if (!rawUrl) {
       return c.json({ ok: false, error: "缺少 probe targetUrl 参数" }, 400)
     }
-    let parsed: URL
-    try {
-      parsed = new URL(rawUrl)
-    } catch {
-      return c.json({ ok: false, error: "无效的 URL 格式" }, 400)
-    }
-    if (!["http:", "https:", "ws:", "wss:"].includes(parsed.protocol)) {
-      return c.json({ ok: false, error: "probe 仅支持 http/https/ws/wss 协议" }, 400)
-    }
-    const hostname = parsed.hostname.toLowerCase()
-    if (
-      hostname === "169.254.169.254" ||
-      hostname === "metadata.google.internal" ||
-      hostname === "metadata.internal"
-    ) {
-      return c.json({ ok: false, error: "已拦截不安全的元数据地址探测请求" }, 400)
-    }
+    const parsed = await assertSafeOutboundUrl(rawUrl, ["http:", "https:", "ws:", "wss:"], {
+      resolveDns: true,
+    })
     const timeoutMs = Math.min(5000, Math.max(300, Number(body.timeoutMs ?? 2500) || 2500))
     const start = Date.now()
     if (parsed.protocol === "ws:" || parsed.protocol === "wss:") {
@@ -760,28 +754,7 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     const body = await c.req.json<{ providerId?: string; provider?: Record<string, any> }>()
     const rawUrl = typeof body?.provider?.baseUrl === "string" ? body.provider.baseUrl.trim() : ""
     if (rawUrl) {
-      let parsed: URL
-      try {
-        parsed = new URL(rawUrl)
-      } catch {
-        return c.json({ ok: false, error: "无效的模型端点 URL 格式" }, 400)
-      }
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        return c.json({ ok: false, error: "模型端点仅支持 http/https 协议" }, 400)
-      }
-      const h = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase()
-      if (
-        h === "169.254.169.254" ||
-        h === "::ffff:a9fe:a9fe" ||
-        h === "::ffff:169.254.169.254" ||
-        h === "fd00:ec2::254" ||
-        h === "100.100.100.200" ||
-        h === "::ffff:6464:64c8" ||
-        h === "metadata.google.internal" ||
-        h === "metadata.internal"
-      ) {
-        return c.json({ ok: false, error: "已拦截不安全的云元数据地址探测请求" }, 400)
-      }
+      await assertSafeOutboundUrl(rawUrl, ["http:", "https:"], { resolveDns: true })
     }
     const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.probeProvider", body)
     return c.json({ ok: true, ...res })
@@ -1163,7 +1136,8 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
   })
 
   const server = createAdaptorServer({ fetch: app.fetch }) as HttpServer
-  const wss = new WebSocketServer({ noServer: true })
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 })
+  const wsRoles = new WeakMap<WebSocket, "admin" | "viewer">()
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject)
@@ -1178,10 +1152,13 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
   const clientLogSubs = new Map<WebSocket, Set<string>>()
   const clientPacketSubs = new Map<WebSocket, Set<string>>()
   const clientAiTraceSubs = new Map<WebSocket, Set<string>>()
+  const MAX_WS_BUFFERED_BYTES = 4 * 1024 * 1024
   const sendWs = (ws: WebSocket, frame: WsServerFrame) => {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(frame))
-    }
+    if (ws.readyState !== WebSocket.OPEN) return
+    const isStreamBatch =
+      frame.type === "log_batch" || frame.type === "packet_batch" || frame.type === "ai_trace_batch"
+    if (isStreamBatch && ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) return
+    ws.send(JSON.stringify(frame))
   }
 
   const unsubBroadcast = coordinator.onBroadcast(frame => {
@@ -1202,7 +1179,14 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
   })
 
   server.on("upgrade", (req, socket, head) => {
-    const pathname = new URL(req.url ?? "/", "http://localhost").pathname
+    let pathname = "/"
+    try {
+      pathname = new URL(req.url ?? "/", "http://localhost").pathname
+    } catch {
+      socket.write("HTTP/1.1 400 Bad Request\r\n\r\n")
+      socket.destroy()
+      return
+    }
     if (pathname !== "/api/v1/ws") {
       socket.write("HTTP/1.1 404 Not Found\r\n\r\n")
       socket.destroy()
@@ -1213,12 +1197,20 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
       socket.destroy()
       return
     }
+    const role =
+      auth.getRequestRole({
+        cookie: req.headers.cookie,
+        authorization: req.headers.authorization,
+      }) ?? "viewer"
     wss.handleUpgrade(req, socket, head, ws => {
+      wsRoles.set(ws, role)
       wss.emit("connection", ws, req)
     })
   })
 
   wss.on("connection", async ws => {
+    ws.on("error", () => {})
+    const wsRole = wsRoles.get(ws) ?? "viewer"
     const subs = new Set<string>()
     const psubs = new Set<string>()
     clientLogSubs.set(ws, subs)
@@ -1254,7 +1246,12 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
       } else if (msg.op === "unsubscribe_logs" && msg.projectKey && subs.has(msg.projectKey)) {
         subs.delete(msg.projectKey)
         await coordinator.unsubscribeProjectLogs(msg.projectKey)
-      } else if (msg.op === "subscribe_packets" && msg.projectKey && !psubs.has(msg.projectKey)) {
+      } else if (
+        msg.op === "subscribe_packets" &&
+        wsRole === "admin" &&
+        msg.projectKey &&
+        !psubs.has(msg.projectKey)
+      ) {
         psubs.add(msg.projectKey)
         await coordinator.subscribeProjectPackets(msg.projectKey, msg.includeHeartbeat ?? false)
       } else if (msg.op === "unsubscribe_packets" && msg.projectKey && psubs.has(msg.projectKey)) {

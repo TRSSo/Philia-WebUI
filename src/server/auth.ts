@@ -1,9 +1,81 @@
 import crypto from "node:crypto"
+import dns from "node:dns/promises"
 import fss from "node:fs"
 import fs from "node:fs/promises"
 import type { IncomingMessage } from "node:http"
+import net from "node:net"
 import Path from "node:path"
+import { ulid } from "ulid"
 import YAML from "yaml"
+
+export class HttpError extends Error {
+  readonly status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
+export function isMetadataOrLinkLocalIp(rawIp: string): boolean {
+  const ip = rawIp.replace(/^\[|\]$/g, "").toLowerCase()
+  if (
+    ip === "169.254.169.254" ||
+    ip === "100.100.100.200" ||
+    ip === "fd00:ec2::254" ||
+    ip === "::ffff:a9fe:a9fe" ||
+    ip === "::ffff:169.254.169.254" ||
+    ip === "::ffff:6464:64c8" ||
+    ip === "::ffff:100.100.100.200"
+  ) {
+    return true
+  }
+  if (ip.startsWith("169.254.") || ip.startsWith("::ffff:169.254.")) return true
+  if (
+    ip.startsWith("fe80:") ||
+    ip.startsWith("fe90:") ||
+    ip.startsWith("fea0:") ||
+    ip.startsWith("feb0:")
+  ) {
+    return true
+  }
+  return false
+}
+
+export async function assertSafeOutboundUrl(
+  rawUrl: string,
+  allowedProtocols: string[] = ["http:", "https:"],
+  opts: { resolveDns?: boolean } = {},
+): Promise<URL> {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl.trim())
+  } catch {
+    throw new HttpError(400, "无效的 URL 格式")
+  }
+  if (!allowedProtocols.includes(parsed.protocol)) {
+    throw new HttpError(400, `仅支持 ${allowedProtocols.join("/")} 协议`)
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase()
+  if (
+    !host ||
+    host === "metadata.google.internal" ||
+    host === "metadata.internal" ||
+    host === "instance-data" ||
+    isMetadataOrLinkLocalIp(host)
+  ) {
+    throw new HttpError(400, "已拦截不安全的云元数据或链路本地地址请求")
+  }
+  if (opts.resolveDns && net.isIP(host) === 0 && host !== "localhost") {
+    const addrs = await dns.lookup(host, { all: true }).catch(() => [])
+    for (const entry of addrs) {
+      if (isMetadataOrLinkLocalIp(entry.address)) {
+        throw new HttpError(400, "已拦截解析到云元数据或链路本地地址的请求")
+      }
+    }
+  }
+  return parsed
+}
+
 import type { AuditLogEntryDto, AuthRole } from "../shared/types.js"
 import { writeYamlAtomicPreservingComments } from "./yaml-store.js"
 
@@ -41,11 +113,26 @@ function hashSessionId(sid: string): string {
 }
 
 function writeFileAtomicSync(filePath: string, content: string, mode = 0o600): void {
-  const dir = Path.dirname(filePath)
+  const resolved = Path.resolve(filePath)
+  const dir = Path.dirname(resolved)
   fss.mkdirSync(dir, { recursive: true })
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
-  fss.writeFileSync(tmpPath, content, { encoding: "utf8", mode })
-  fss.renameSync(tmpPath, filePath)
+  const tmpPath = Path.join(dir, `.${Path.basename(resolved)}.${process.pid}.${ulid()}.tmp`)
+  try {
+    const fd = fss.openSync(tmpPath, "w", mode)
+    try {
+      fss.writeFileSync(fd, content, "utf8")
+      try {
+        fss.fsyncSync(fd)
+      } catch {}
+    } finally {
+      fss.closeSync(fd)
+    }
+    fss.renameSync(tmpPath, resolved)
+  } finally {
+    try {
+      if (fss.existsSync(tmpPath)) fss.unlinkSync(tmpPath)
+    } catch {}
+  }
 }
 
 export class AuthController {
@@ -261,6 +348,15 @@ export class AuthController {
       if (u.protocol !== "http:" && u.protocol !== "https:") {
         throw Error(`${label} 仅支持 http:// 或 https:// 协议`)
       }
+      const h = u.hostname.replace(/^\[|\]$/g, "").toLowerCase()
+      if (
+        h === "metadata.google.internal" ||
+        h === "metadata.internal" ||
+        h === "instance-data" ||
+        isMetadataOrLinkLocalIp(h)
+      ) {
+        throw Error(`${label} 禁止指向云元数据或链路本地地址`)
+      }
       return trimmed
     }
 
@@ -449,6 +545,15 @@ export class AuthController {
 
   recordFailure(ip: string) {
     const now = Date.now()
+    if (this.failedAttempts.size >= 2048) {
+      for (const [k, v] of this.failedAttempts) {
+        if (now >= v.resetAt) this.failedAttempts.delete(k)
+      }
+      if (this.failedAttempts.size >= 4096) {
+        const oldestKey = this.failedAttempts.keys().next().value
+        if (oldestKey) this.failedAttempts.delete(oldestKey)
+      }
+    }
     const rec = this.failedAttempts.get(ip)
     if (!rec || now >= rec.resetAt) {
       this.failedAttempts.set(ip, { count: 1, resetAt: now + 60_000 })
@@ -510,7 +615,11 @@ export class AuthController {
       if (idx <= 0) continue
       const k = part.slice(0, idx).trim()
       const v = part.slice(idx + 1).trim()
-      out[k] = decodeURIComponent(v)
+      try {
+        out[k] = decodeURIComponent(v)
+      } catch {
+        out[k] = v
+      }
     }
     return out
   }
@@ -558,7 +667,23 @@ export class AuthController {
     for (const filePath of [`${this.auditPath}.1`, this.auditPath]) {
       if (!fss.existsSync(filePath)) continue
       try {
-        const raw = await fs.readFile(filePath, "utf8")
+        const st = await fs.stat(filePath)
+        let raw = ""
+        if (st.size > 2 * 1024 * 1024) {
+          const fh = await fs.open(filePath, "r")
+          try {
+            const len = 2 * 1024 * 1024
+            const buf = Buffer.allocUnsafe(len)
+            const { bytesRead } = await fh.read(buf, 0, len, st.size - len)
+            const slice = buf.subarray(0, bytesRead).toString("utf8")
+            const nl = slice.indexOf("\n")
+            raw = nl >= 0 ? slice.slice(nl + 1) : slice
+          } finally {
+            await fh.close()
+          }
+        } else {
+          raw = await fs.readFile(filePath, "utf8")
+        }
         for (const line of raw.split("\n")) {
           const trimmed = line.trim()
           if (!trimmed) continue

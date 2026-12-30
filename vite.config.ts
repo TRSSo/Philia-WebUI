@@ -8,7 +8,29 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
     sourcemap: false,
-    chunkSizeWarningLimit: 800,
+    chunkSizeWarningLimit: 600,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return undefined
+          if (
+            id.includes("/react/") ||
+            id.includes("/react-dom/") ||
+            id.includes("/scheduler/")
+          ) {
+            return "react-vendor"
+          }
+          if (
+            id.includes("@tanstack/react-query") ||
+            id.includes("/zustand/") ||
+            id.includes("@base-ui/react")
+          ) {
+            return "state-vendor"
+          }
+          return undefined
+        },
+      },
+    },
   },
   server: {
     port: 5173,

@@ -1,3 +1,4 @@
+import "@xterm/xterm/css/xterm.css"
 import { Terminal } from "@xterm/xterm"
 import { useEffect, useRef } from "react"
 import type { LoggerEventDto } from "../shared/types.js"

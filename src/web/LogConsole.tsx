@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import Anser from "anser"
 import { Archive, ArrowDownToLine, Download, Eraser, RefreshCw, TerminalSquare } from "lucide-react"
-import React, { Suspense, useEffect, useMemo, useState } from "react"
+import React, { Suspense, useEffect, useMemo, useRef, useState } from "react"
 import { VList } from "virtua"
 import { api } from "./api.js"
 import {
@@ -11,7 +11,7 @@ import {
   useMultiProjectVersion,
 } from "./log-buffer.js"
 import { Badge, Button, Card, Input } from "./ui.js"
-import { toProjectKey, useUiStore } from "./ui-store.js"
+import { parseProjectKey, toProjectKey, useUiStore } from "./ui-store.js"
 import { realtimeWs } from "./ws.js"
 
 const LazyXtermPane = React.lazy(() => import("./XtermPane.js"))
@@ -77,12 +77,18 @@ export function LogConsole() {
   const [selectedKeys, setSelectedKeys] = useState<string[]>(() =>
     primaryProjectKey ? [primaryProjectKey] : [],
   )
+  const prevPrimaryKeyRef = useRef(primaryProjectKey)
 
   useEffect(() => {
-    if (primaryProjectKey && !selectedKeys.includes(primaryProjectKey)) {
-      setSelectedKeys(prev => (prev.length === 0 ? [primaryProjectKey] : prev))
+    if (!primaryProjectKey) return
+    if (prevPrimaryKeyRef.current !== primaryProjectKey) {
+      prevPrimaryKeyRef.current = primaryProjectKey
+      setSelectedKeys(prev => (prev.includes(primaryProjectKey) ? prev : [primaryProjectKey]))
+      setSelectedArchive(null)
+    } else if (selectedKeys.length === 0) {
+      setSelectedKeys([primaryProjectKey])
     }
-  }, [primaryProjectKey, selectedKeys])
+  }, [primaryProjectKey, selectedKeys.length])
 
   const activeKeys = useMemo(() => {
     if (selectedKeys.length > 0) return selectedKeys
@@ -96,9 +102,10 @@ export function LogConsole() {
       }
       return [...prev, key]
     })
-    const [kind, ...rest] = key.split(":")
-    if (kind === "impl" || kind === "app") {
-      selectProject({ kind, instanceName: rest.join(":") })
+    const parsed = parseProjectKey(key)
+    if (parsed) {
+      prevPrimaryKeyRef.current = key
+      selectProject(parsed)
       setSelectedArchive(null)
     }
   }
@@ -110,11 +117,10 @@ export function LogConsole() {
     const unsubs: Array<() => void> = []
 
     for (const key of activeKeys) {
-      const [kind, ...rest] = key.split(":")
-      const name = rest.join(":")
-      if ((kind === "impl" || kind === "app") && name) {
+      const parsed = parseProjectKey(key)
+      if (parsed) {
         api
-          .getMemoryLogs(kind, name, 0, 500)
+          .getMemoryLogs(parsed.kind, parsed.instanceName, 0, 500)
           .then(events => {
             if (!cancelled && events.length > 0) {
               projectLogStore.replaceAll(key, events)
