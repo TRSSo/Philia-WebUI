@@ -11,6 +11,8 @@ export declare class WorkspaceCoordinator {
     private logFlushTimer?;
     private packetBatchBuffers;
     private packetFlushTimer?;
+    private aiTraceBatchBuffers;
+    private aiTraceFlushTimer?;
     private pollTimer?;
     private metricsTimer?;
     private zstdActiveCount;
@@ -70,6 +72,10 @@ export declare class WorkspaceCoordinator {
     unsubscribeProjectLogs(projectKey: string): Promise<void>;
     subscribeProjectPackets(projectKey: string, includeHeartbeat?: boolean): Promise<void>;
     unsubscribeProjectPackets(projectKey: string): Promise<void>;
+    private enqueueAiTraceEvent;
+    subscribeProjectAiTrace(projectKey: string): Promise<void>;
+    unsubscribeProjectAiTrace(projectKey: string): Promise<void>;
+    callAiRpc<T = any>(instanceName: string, method: string, params?: unknown): Promise<T>;
     private sampleRuntimeMetrics;
     getProjectMetrics(kind: ProjectKind, instanceName: string): Promise<ProjectMetricsDto | null>;
     getProjectMetricsHistory(kind: ProjectKind, instanceName: string, windowKey?: "15m" | "1h"): MetricsHistoryPointDto[];

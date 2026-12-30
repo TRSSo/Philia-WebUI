@@ -86,6 +86,7 @@ export interface ProjectSummaryDto {
     lastError?: string;
     restartAttemptCount?: number;
     metrics?: ProjectMetricsDto;
+    capabilities?: string[];
 }
 export interface ProjectTemplateDto {
     kind: ProjectKind;
@@ -350,6 +351,267 @@ export interface TtyStateDto {
     messages: TtyMessageBubbleDto[];
     pendingRequests?: TtyPendingRequestDto[];
 }
+export type AiProviderProtocol = "openai" | "openai-responses" | "gemini" | "anthropic" | "openai-compat";
+export interface AiProviderDto {
+    id: string;
+    name: string;
+    protocol: AiProviderProtocol;
+    baseUrl: string;
+    defaultModel: string;
+    models?: string[];
+    enabled: boolean;
+    allowLocalhost?: boolean;
+    timeoutMs?: number;
+    hasApiKey: boolean;
+    apiKeyPreview?: string;
+    cooldown?: {
+        untilMs: number;
+        reason: string;
+    };
+}
+export interface AiTierRouteDto {
+    providerId: string;
+    model: string;
+    maxOutputTokens?: number;
+    reasoningEffort?: "off" | "minimal" | "low" | "medium" | "high";
+}
+export interface AiRoutingDto {
+    defaultProviderId: string;
+    defaultModel: string;
+    fallbackChain: Array<{
+        providerId: string;
+        model: string;
+    }>;
+    tiers: {
+        auxiliary?: AiTierRouteDto;
+        chat?: AiTierRouteDto;
+        agent?: AiTierRouteDto;
+    };
+    maxInteractiveConcurrency: number;
+    maxBackgroundConcurrency: number;
+    cooldownMs: number;
+}
+export interface AiPersonaDto {
+    id: string;
+    name: string;
+    prompt: string;
+    temperature: number;
+    voiceEnabled: boolean;
+    updatedAt: number;
+}
+export interface AiGroupPolicyDto {
+    groupId: string;
+    personaId?: string;
+    triggerMode: "mention" | "prefix" | "ambient" | "disabled";
+    ambientEnabled: boolean;
+    enabledDelegates: string[];
+    enabledSkills: string[];
+    rateLimitPerMin: number;
+    updatedAt: number;
+}
+export interface AiDelegateDto {
+    id: string;
+    appKey: string;
+    domain: string;
+    description: string;
+    mode: "capability" | "sandbox_capture";
+    commandTemplate?: string;
+    allowedCapabilities: string[];
+    requiredRole: "member" | "admin" | "owner";
+    enabled: boolean;
+    timeoutMs: number;
+    forwardCapturedImages?: boolean;
+    injectCapturedImagesToVision?: boolean;
+    updatedAt: number;
+}
+export type AiWebSearchProvider = "auto" | "searxng" | "tavily" | "brave" | "jina" | "exa";
+export interface AiBuiltinConfigDto {
+    tools: {
+        webSearch: boolean;
+        webFetch: boolean;
+        timeAndCalc: boolean;
+        scheduleReminder: boolean;
+        sendSticker: boolean;
+        generateImage: boolean;
+    };
+    webSearch: {
+        provider: AiWebSearchProvider;
+        endpointUrl?: string;
+        maxResults: number;
+        hasApiKey: boolean;
+        apiKeyPreview?: string;
+    };
+    imageRoute?: {
+        providerId: string;
+        model: string;
+        size?: string;
+        sendResponseFormat?: boolean;
+    };
+    ttsRoute?: {
+        providerId: string;
+        model: string;
+        voice?: string;
+        responseFormat?: "mp3" | "opus" | "wav";
+        speed?: number;
+    };
+}
+export interface AiPresetDto {
+    id: string;
+    kind: "delegate" | "skill";
+    name: string;
+    description: string;
+    installed: boolean;
+}
+export interface AiReminderDto {
+    id: string;
+    scope: string;
+    scene: "group" | "private";
+    targetId: string;
+    creatorId: string;
+    message: string;
+    fireAt: number;
+    status: "pending" | "fired" | "cancelled" | "expired";
+    createdAt: number;
+}
+export interface AiPeerCapabilityDto {
+    id: string;
+    title: string;
+    description: string;
+    ownerApp: string;
+    sideEffects: "read_only" | "write_local" | "external_io" | "destructive";
+    requiredRole: "member" | "admin" | "owner";
+    requiresApproval: boolean;
+    inputSchema: Record<string, unknown>;
+    online: boolean;
+}
+export interface AiMcpServerDto {
+    id: string;
+    name: string;
+    transport: "stdio" | "streamable_http";
+    endpointOrCmd: string;
+    args: string[];
+    headers: Record<string, string>;
+    requiredRole: "member" | "admin" | "owner";
+    enabled: boolean;
+    lastStatus: string;
+    toolCount: number;
+    lastError?: string;
+    updatedAt: number;
+}
+export interface AiSkillDto {
+    id: string;
+    name: string;
+    description: string;
+    bodyMarkdown: string;
+    allowedTools: string[];
+    minRole: "member" | "admin" | "owner";
+    enabled: boolean;
+    updatedAt: number;
+}
+export interface AiKnowledgeDocDto {
+    id: string;
+    title: string;
+    content: string;
+    tags: string[];
+    contentHash: string;
+    embeddingFp?: string;
+    updatedAt: number;
+}
+export interface AiMemoryDto {
+    id: string;
+    scope: string;
+    kind: string;
+    content: string;
+    sourceUserId?: string;
+    sourceRole: string;
+    trustScore: number;
+    evidenceCount: number;
+    authors: string[];
+    status: "active" | "staged" | "quarantined";
+    createdAt: number;
+    updatedAt: number;
+}
+export interface AiStickerDto {
+    id: string;
+    name: string;
+    sha256: string;
+    dhash: string;
+    scope: string;
+    tags: string[];
+    description: string;
+    urlOrPath: string;
+    status: "active" | "pending" | "blocked";
+    usageCount: number;
+    lastUsedAt: number;
+    createdAt: number;
+}
+export interface AiArtifactDto {
+    id: string;
+    scope: string;
+    kind: string;
+    toolName: string;
+    filename: string;
+    mimeType: string;
+    sizeBytes: number;
+    summary: string;
+    encoding: "utf8" | "base64";
+    createdAt: number;
+    expiresAt: number;
+}
+export interface AiApprovalDto {
+    id: string;
+    noticeId?: string;
+    scope: string;
+    capabilityId: string;
+    argsJson: string;
+    payloadHash: string;
+    requesterId: string;
+    requiredRole: "member" | "admin" | "owner";
+    reason: string;
+    status: "pending" | "approved" | "rejected" | "expired" | "executed";
+    createdAt: number;
+    expiresAt: number;
+    resolvedBy?: string;
+    resolvedAt?: number;
+}
+export interface AiTraceEventDto {
+    projectKey?: string;
+    id: string;
+    ts: number;
+    sessionId: string;
+    scene: string;
+    stage: "route" | "context" | "llm" | "tool" | "delegate" | "artifact" | "reply" | "error";
+    summary: string;
+    durationMs?: number;
+    providerId?: string;
+    model?: string;
+    tokenUsage?: {
+        inputTokens: number;
+        outputTokens: number;
+        cachedTokens?: number;
+    };
+    payloadJson?: string;
+}
+export interface AiOverviewDto {
+    providersCount: number;
+    enabledProvidersCount: number;
+    cooldownProvidersCount: number;
+    interactiveActive: number;
+    backgroundActive: number;
+    personasCount: number;
+    groupPoliciesCount: number;
+    delegatesCount: number;
+    mcpServersCount: number;
+    skillsCount: number;
+    knowledgeDocsCount: number;
+    activeMemoriesCount: number;
+    stickersCount: number;
+    artifactsCount: number;
+    pendingApprovalsCount: number;
+    pendingRemindersCount?: number;
+    enabledBuiltinsCount?: number;
+    routing: AiRoutingDto;
+}
 export type WsClientFrame = {
     op: "subscribe_logs";
     projectKey: string;
@@ -363,6 +625,12 @@ export type WsClientFrame = {
     includeHeartbeat?: boolean;
 } | {
     op: "unsubscribe_packets";
+    projectKey: string;
+} | {
+    op: "subscribe_ai_trace";
+    projectKey: string;
+} | {
+    op: "unsubscribe_ai_trace";
     projectKey: string;
 } | {
     op: "ping";
@@ -385,6 +653,10 @@ export type WsServerFrame = {
     type: "packet_batch";
     projectKey: string;
     packets: RpcPacketEventDto[];
+} | {
+    type: "ai_trace_batch";
+    projectKey: string;
+    traces: AiTraceEventDto[];
 } | {
     type: "notices_updated";
     notices: NoticeDto[];
