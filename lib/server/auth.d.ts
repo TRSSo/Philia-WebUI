@@ -1,4 +1,12 @@
 import type { IncomingMessage } from "node:http";
+export declare class HttpError extends Error {
+    readonly status: number;
+    constructor(status: number, message: string);
+}
+export declare function isMetadataOrLinkLocalIp(rawIp: string): boolean;
+export declare function assertSafeOutboundUrl(rawUrl: string, allowedProtocols?: string[], opts?: {
+    resolveDns?: boolean;
+}): Promise<URL>;
 import type { AuditLogEntryDto, AuthRole } from "../shared/types.js";
 export declare const SESSION_COOKIE_NAME = "philia_webui_sid";
 export interface WebUiServerConfig {

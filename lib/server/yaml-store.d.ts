@@ -3,7 +3,7 @@
  */
 export declare function assertSafeSegment(segment: string, label?: string): string;
 /**
- * 校验目标路径严格限制在 baseDir 内部（含符号链接 realpath 校验）
+ * 校验目标路径严格限制在 baseDir 内部（含多层未创建父目录向上的符号链接 realpath 校验）
  */
 export declare function resolveConfinedPath(baseDir: string, ...segments: string[]): Promise<string>;
 export declare function normalizePlainObject(v: unknown): unknown;
