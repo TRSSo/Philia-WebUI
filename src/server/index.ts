@@ -337,7 +337,8 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     const isSecretRead =
       c.req.path === "/api/v1/workspace/backup" ||
       c.req.path === "/api/v1/audit" ||
-      c.req.path === "/api/v1/settings"
+      c.req.path === "/api/v1/settings" ||
+      /^\/api\/v1\/ai\/[^/]+\/artifacts\/[^/]+\/content$/.test(c.req.path)
     if ((isMutating || isSecretRead) && role !== "admin") {
       return c.json({ ok: false, error: "Forbidden: 只读访客 (viewer) 无权执行该操作" }, 403)
     }
@@ -731,6 +732,371 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     return c.json({ ok: true, plugins })
   })
 
+  // Philia-App-AI Control-Plane Manager RPC Proxy
+  app.get("/api/v1/ai/:instance/overview", async c => {
+    const overview = await coordinator.callAiRpc(c.req.param("instance"), "ai.getOverview")
+    return c.json({ ok: true, overview })
+  })
+
+  app.get("/api/v1/ai/:instance/providers", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listProviders")
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/providers", async c => {
+    const body = await c.req.json<Record<string, unknown>>()
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.upsertProvider", body)
+    return c.json({ ok: true, ...res })
+  })
+
+  app.delete("/api/v1/ai/:instance/providers/:id", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.deleteProvider", {
+      id: c.req.param("id"),
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/providers/probe", async c => {
+    const body = await c.req.json<{ providerId?: string; provider?: Record<string, any> }>()
+    const rawUrl = typeof body?.provider?.baseUrl === "string" ? body.provider.baseUrl.trim() : ""
+    if (rawUrl) {
+      let parsed: URL
+      try {
+        parsed = new URL(rawUrl)
+      } catch {
+        return c.json({ ok: false, error: "无效的模型端点 URL 格式" }, 400)
+      }
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return c.json({ ok: false, error: "模型端点仅支持 http/https 协议" }, 400)
+      }
+      const h = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase()
+      if (
+        h === "169.254.169.254" ||
+        h === "::ffff:a9fe:a9fe" ||
+        h === "::ffff:169.254.169.254" ||
+        h === "fd00:ec2::254" ||
+        h === "100.100.100.200" ||
+        h === "::ffff:6464:64c8" ||
+        h === "metadata.google.internal" ||
+        h === "metadata.internal"
+      ) {
+        return c.json({ ok: false, error: "已拦截不安全的云元数据地址探测请求" }, 400)
+      }
+    }
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.probeProvider", body)
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/routing", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.getRouting")
+    return c.json({ ok: true, ...res })
+  })
+
+  app.put("/api/v1/ai/:instance/routing", async c => {
+    const body = await c.req.json<Record<string, unknown>>()
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.saveRouting", body)
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/builtins", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.getBuiltinConfig")
+    return c.json({ ok: true, ...res })
+  })
+
+  app.put("/api/v1/ai/:instance/builtins", async c => {
+    const body = await c.req.json<Record<string, unknown>>()
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.saveBuiltinConfig", body)
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/presets", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listPresets")
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/presets/:id/apply", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.applyPreset", {
+      id: c.req.param("id"),
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/reminders", async c => {
+    const scope = c.req.query("scope") || undefined
+    const status = c.req.query("status") || undefined
+    const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listReminders", {
+      scope,
+      status,
+      limit,
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.delete("/api/v1/ai/:instance/reminders/:id", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.deleteReminder", {
+      id: c.req.param("id"),
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/personas", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listPersonas")
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/personas", async c => {
+    const body = await c.req.json<Record<string, unknown>>()
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.upsertPersona", body)
+    return c.json({ ok: true, ...res })
+  })
+
+  app.delete("/api/v1/ai/:instance/personas/:id", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.deletePersona", {
+      id: c.req.param("id"),
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/groups", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listGroupPolicies")
+    return c.json({ ok: true, ...res })
+  })
+
+  app.put("/api/v1/ai/:instance/groups/:groupId", async c => {
+    const body = await c.req.json<Record<string, unknown>>()
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.saveGroupPolicy", {
+      ...body,
+      groupId: c.req.param("groupId"),
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.delete("/api/v1/ai/:instance/groups/:groupId", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.deleteGroupPolicy", {
+      groupId: c.req.param("groupId"),
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/delegates", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listDelegates")
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/delegates", async c => {
+    const body = await c.req.json<Record<string, unknown>>()
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.upsertDelegate", body)
+    return c.json({ ok: true, ...res })
+  })
+
+  app.delete("/api/v1/ai/:instance/delegates/:id", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.deleteDelegate", {
+      id: c.req.param("id"),
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/capabilities", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.discoverPeerCapabilities")
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/mcp", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listMcpServers")
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/mcp", async c => {
+    const body = await c.req.json<Record<string, unknown>>()
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.upsertMcpServer", body)
+    return c.json({ ok: true, ...res })
+  })
+
+  app.delete("/api/v1/ai/:instance/mcp/:id", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.deleteMcpServer", {
+      id: c.req.param("id"),
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/mcp/:id/sync", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.syncMcpServer", {
+      id: c.req.param("id"),
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/skills", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listSkills")
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/skills", async c => {
+    const body = await c.req.json<Record<string, unknown>>()
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.upsertSkill", body)
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/skills/:id/toggle", async c => {
+    const body = await c.req.json<{ enabled?: boolean }>()
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.setSkillEnabled", {
+      id: c.req.param("id"),
+      enabled: Boolean(body.enabled),
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.delete("/api/v1/ai/:instance/skills/:id", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.deleteSkill", {
+      id: c.req.param("id"),
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/knowledge", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listKnowledge")
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/knowledge", async c => {
+    const body = await c.req.json<Record<string, unknown>>()
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.upsertKnowledge", body)
+    return c.json({ ok: true, ...res })
+  })
+
+  app.delete("/api/v1/ai/:instance/knowledge/:id", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.deleteKnowledge", {
+      id: c.req.param("id"),
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/knowledge/reindex", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.ragReindex")
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/memory", async c => {
+    const scope = c.req.query("scope") || undefined
+    const status = c.req.query("status") || undefined
+    const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listMemory", {
+      scope,
+      status,
+      limit,
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.delete("/api/v1/ai/:instance/memory/:id", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.deleteMemory", {
+      id: c.req.param("id"),
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/stickers", async c => {
+    const scope = c.req.query("scope") || undefined
+    const status = c.req.query("status") || undefined
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listStickers", {
+      scope,
+      status,
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/stickers", async c => {
+    const body = await c.req.json<Record<string, unknown>>()
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.upsertSticker", body)
+    return c.json({ ok: true, ...res })
+  })
+
+  app.delete("/api/v1/ai/:instance/stickers/:id", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.deleteSticker", {
+      id: c.req.param("id"),
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/artifacts", async c => {
+    const scope = c.req.query("scope") || undefined
+    const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listArtifacts", {
+      scope,
+      limit,
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/artifacts/:id/content", async c => {
+    const res = await coordinator.callAiRpc<{
+      meta: { filename: string; mimeType: string; encoding: "utf8" | "base64" }
+      content: string
+    }>(c.req.param("instance"), "ai.getArtifactContent", {
+      id: c.req.param("id"),
+    })
+    const safeFilename = String(res.meta?.filename || "artifact.txt").replace(/["\r\n\\]/g, "_")
+    const rawMime = String(res.meta?.mimeType || "text/plain; charset=utf-8")
+    const isSafeInline =
+      rawMime.startsWith("text/plain") ||
+      rawMime.startsWith("application/json") ||
+      rawMime === "image/png" ||
+      rawMime === "image/jpeg" ||
+      rawMime === "image/webp"
+    const disposition = `${isSafeInline ? "inline" : "attachment"}; filename="${safeFilename}"`
+    const bodyBuf =
+      res.meta?.encoding === "base64"
+        ? Buffer.from(res.content, "base64")
+        : Buffer.from(res.content, "utf8")
+    return new Response(new Uint8Array(bodyBuf), {
+      status: 200,
+      headers: {
+        "Content-Type": isSafeInline ? rawMime : "application/octet-stream",
+        "Content-Disposition": disposition,
+        "Content-Security-Policy": "sandbox; default-src 'none'",
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+      },
+    })
+  })
+
+  app.delete("/api/v1/ai/:instance/artifacts/:id", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.deleteArtifact", {
+      id: c.req.param("id"),
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/approvals", async c => {
+    const status = c.req.query("status") || undefined
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listApprovals", {
+      status,
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/approvals/:id/resolve", async c => {
+    const body = await c.req.json<{ approve: boolean }>()
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.resolveApproval", {
+      id: c.req.param("id"),
+      approve: Boolean(body.approve),
+      resolverId: "webui_admin",
+      resolverRole: "owner",
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/traces", async c => {
+    const sessionId = c.req.query("sessionId") || undefined
+    const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listTraces", {
+      sessionId,
+      limit,
+    })
+    return c.json({ ok: true, ...res })
+  })
+
   // Full-Event Web TTY Chat Sandbox
   app.get("/api/v1/tty/state", c => c.json({ ok: true, tty: coordinator.getTtyState() }))
   app.get("/api/v1/tty/targets", async c =>
@@ -811,6 +1177,7 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
 
   const clientLogSubs = new Map<WebSocket, Set<string>>()
   const clientPacketSubs = new Map<WebSocket, Set<string>>()
+  const clientAiTraceSubs = new Map<WebSocket, Set<string>>()
   const sendWs = (ws: WebSocket, frame: WsServerFrame) => {
     if (ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(frame))
@@ -826,6 +1193,9 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
       } else if (frame.type === "packet_batch") {
         const psubs = clientPacketSubs.get(ws)
         if (!psubs?.has(frame.projectKey)) continue
+      } else if (frame.type === "ai_trace_batch") {
+        const tsubs = clientAiTraceSubs.get(ws)
+        if (!tsubs?.has(frame.projectKey)) continue
       }
       sendWs(ws, frame)
     }
@@ -853,6 +1223,8 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     const psubs = new Set<string>()
     clientLogSubs.set(ws, subs)
     clientPacketSubs.set(ws, psubs)
+    const tsubs = new Set<string>()
+    clientAiTraceSubs.set(ws, tsubs)
 
     const [projects, notices] = await Promise.all([
       coordinator.listProjects(),
@@ -888,6 +1260,12 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
       } else if (msg.op === "unsubscribe_packets" && msg.projectKey && psubs.has(msg.projectKey)) {
         psubs.delete(msg.projectKey)
         await coordinator.unsubscribeProjectPackets(msg.projectKey)
+      } else if (msg.op === "subscribe_ai_trace" && msg.projectKey && !tsubs.has(msg.projectKey)) {
+        tsubs.add(msg.projectKey)
+        await coordinator.subscribeProjectAiTrace(msg.projectKey)
+      } else if (msg.op === "unsubscribe_ai_trace" && msg.projectKey && tsubs.has(msg.projectKey)) {
+        tsubs.delete(msg.projectKey)
+        await coordinator.unsubscribeProjectAiTrace(msg.projectKey)
       }
     })
 
@@ -897,11 +1275,16 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
       for (const projectKey of subs) {
         coordinator.unsubscribeProjectLogs(projectKey).catch(() => {})
       }
+      clientAiTraceSubs.delete(ws)
       for (const projectKey of psubs) {
         coordinator.unsubscribeProjectPackets(projectKey).catch(() => {})
       }
+      for (const projectKey of tsubs) {
+        coordinator.unsubscribeProjectAiTrace(projectKey).catch(() => {})
+      }
       subs.clear()
       psubs.clear()
+      tsubs.clear()
     })
   })
 
