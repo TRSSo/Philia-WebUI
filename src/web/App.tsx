@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   Activity,
   Bell,
+  Bot,
   Command,
   Download,
   FileSliders,
@@ -24,7 +25,7 @@ import {
   Trash2,
   Upload,
 } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
 import type {
   AuthRole,
   ProjectKind,
@@ -40,6 +41,9 @@ import { LogConsole } from "./LogConsole.js"
 import { NoticeCenterOverlay } from "./NoticeCenter.js"
 import { PacketSnifferDrawer } from "./PacketSnifferDrawer.js"
 import { PluginManagerView } from "./PluginManagerView.js"
+
+const AiWorkspace = lazy(() => import("./AiWorkspace.js"))
+
 import { TopologyView } from "./TopologyView.js"
 import { TtySandbox } from "./TtySandbox.js"
 import {
@@ -55,7 +59,7 @@ import {
 import { type NavTab, toProjectKey, useUiStore } from "./ui-store.js"
 import { realtimeWs } from "./ws.js"
 
-const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard }> = [
+const BASE_NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard }> = [
   { id: "overview", label: "项目总览", icon: LayoutDashboard },
   { id: "config", label: "配置中心", icon: FileSliders },
   { id: "topology", label: "连接拓扑", icon: Network },
@@ -64,7 +68,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard
   { id: "plugins", label: "插件管理", icon: Puzzle },
 ]
 
-const MOBILE_NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard }> = [
+const BASE_MOBILE_NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard }> = [
   { id: "overview", label: "概览", icon: LayoutDashboard },
   { id: "config", label: "配置", icon: FileSliders },
   { id: "topology", label: "拓扑", icon: Network },
@@ -96,6 +100,31 @@ export function App() {
   const mobileSidebarOpen = useUiStore(s => s.mobileSidebarOpen)
   const setMobileSidebarOpen = useUiStore(s => s.setMobileSidebarOpen)
   const setProjects = useUiStore(s => s.setProjects)
+  const projects = useUiStore(s => s.projects)
+  const showAiTab = useMemo(
+    () =>
+      activeTab === "ai" ||
+      projects.some(
+        p =>
+          p.kind === "app" &&
+          (Boolean(p.capabilities?.includes("ai")) || p.typeName.toLowerCase() === "philia-app-ai"),
+      ),
+    [activeTab, projects],
+  )
+  const navItems = useMemo(
+    () =>
+      showAiTab
+        ? [...BASE_NAV_ITEMS, { id: "ai" as NavTab, label: "AI 工作台", icon: Bot }]
+        : BASE_NAV_ITEMS,
+    [showAiTab],
+  )
+  const mobileNavItems = useMemo(
+    () =>
+      showAiTab
+        ? [...BASE_MOBILE_NAV_ITEMS, { id: "ai" as NavTab, label: "智能", icon: Bot }]
+        : BASE_MOBILE_NAV_ITEMS,
+    [showAiTab],
+  )
   const pushToast = useUiStore(s => s.pushToast)
   const [tokenModalOpen, setTokenModalOpen] = useState(false)
   const [settingsModalOpen, setSettingsModalOpen] = useState(false)
@@ -195,7 +224,7 @@ export function App() {
           )}
 
           <nav className="space-y-1">
-            {NAV_ITEMS.map(item => {
+            {navItems.map(item => {
               const Icon = item.icon
               const active = activeTab === item.id
               return (
@@ -247,7 +276,7 @@ export function App() {
               <Menu className="w-5 h-5" />
             </button>
             <h1 className="text-sm font-semibold">
-              {NAV_ITEMS.find(n => n.id === activeTab)?.label}
+              {navItems.find(n => n.id === activeTab)?.label}
             </h1>
             {!isAdmin && <Badge tone="neutral">只读</Badge>}
           </div>
@@ -322,6 +351,15 @@ export function App() {
           {activeTab === "logs" && <LogConsole />}
           {activeTab === "tty" && <TtySandbox />}
           {activeTab === "plugins" && <PluginManagerView />}
+          {activeTab === "ai" && (
+            <Suspense
+              fallback={
+                <div className="p-8 text-center text-xs text-zinc-500">正在加载 AI 工作台...</div>
+              }
+            >
+              <AiWorkspace />
+            </Suspense>
+          )}
         </main>
       </div>
 
@@ -330,8 +368,8 @@ export function App() {
         aria-label="移动端底部导航"
         className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-zinc-200 dark:border-zinc-800 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)]"
       >
-        <div className="grid grid-cols-6 h-14">
-          {MOBILE_NAV_ITEMS.map(item => {
+        <div className={`grid ${mobileNavItems.length === 7 ? "grid-cols-7" : "grid-cols-6"} h-14`}>
+          {mobileNavItems.map(item => {
             const Icon = item.icon
             const active = activeTab === item.id
             return (
@@ -1117,6 +1155,19 @@ function ProjectSectionGrid({
                   </div>
 
                   <div className="flex items-center gap-1">
+                    {kind === "app" &&
+                      (Boolean(p.capabilities?.includes("ai")) ||
+                        p.typeName.toLowerCase() === "philia-app-ai") && (
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          title="打开 AI 智能体工作台"
+                          onClick={() => onSelectTab(p.instanceName, "ai")}
+                        >
+                          <Bot className="w-3 h-3" />
+                          AI
+                        </Button>
+                      )}
                     {isRunning && (
                       <Button
                         size="xs"

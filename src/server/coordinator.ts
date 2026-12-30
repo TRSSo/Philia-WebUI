@@ -19,6 +19,7 @@ import {
   validateConfigSchema,
 } from "../shared/schema.js"
 import type {
+  AiTraceEventDto,
   LogFileCategoryDto,
   LoggerEventDto,
   MetricsHistoryPointDto,
@@ -104,21 +105,22 @@ const OFFICIAL_PLUGIN_MARKET: Array<Omit<PluginMarketCatalogItemDto, "installed"
     official: true,
   },
   {
-    id: "Philia-App-Yunzai",
-    name: "Philia-App-Yunzai",
-    repoUrl: "https://github.com/TRSSo/Philia-App-Yunzai.git",
-    runtime: "typescript",
-    kinds: ["app"],
-    description: "TRSS-Yunzai 云崽桥接与托管器，支持一键自动安装守护或连接外部 Yunzai",
-    official: true,
-  },
-  {
     id: "philia-rs-app-gscore",
     name: "philia-rs-app-gscore",
     repoUrl: "https://github.com/TRSSo/philia-rs-app-gscore",
     runtime: "rust",
     kinds: ["app"],
     description: "GsCore 早柚核心桥接与托管器，支持连接外部 GsCore 或一键自动安装托管",
+    official: true,
+  },
+  {
+    id: "Philia-App-AI",
+    name: "Philia-App-AI",
+    repoUrl: "https://github.com/TRSSo/Philia-App-AI.git",
+    runtime: "typescript",
+    kinds: ["app"],
+    description:
+      "官方多模型智能体与跨插件能力编排插件，内置四级隔离记忆、MCP 网关、零侵入面板捕获与落盘审批",
     official: true,
   },
   {
@@ -167,6 +169,8 @@ interface ManagedProjectRuntime {
   packetSubCount: number
   followingPacketsRpc: boolean
   includeHeartbeatPackets: boolean
+  aiTraceSubCount: number
+  followingAiTraceRpc: boolean
   lastMetricsSample?: MetricsRateSnapshot
   latestMetrics?: ProjectMetricsDto
   metricsHistory: MetricsHistoryPointDto[]
@@ -258,6 +262,8 @@ export class WorkspaceCoordinator {
   private logFlushTimer?: NodeJS.Timeout
   private packetBatchBuffers = new Map<string, RpcPacketEventDto[]>()
   private packetFlushTimer?: NodeJS.Timeout
+  private aiTraceBatchBuffers = new Map<string, AiTraceEventDto[]>()
+  private aiTraceFlushTimer?: NodeJS.Timeout
   private pollTimer?: NodeJS.Timeout
   private metricsTimer?: NodeJS.Timeout
   private zstdActiveCount = 0
@@ -367,6 +373,7 @@ export class WorkspaceCoordinator {
     if (this.metricsTimer) clearInterval(this.metricsTimer)
     if (this.logFlushTimer) clearTimeout(this.logFlushTimer)
     if (this.packetFlushTimer) clearTimeout(this.packetFlushTimer)
+    if (this.aiTraceFlushTimer) clearTimeout(this.aiTraceFlushTimer)
     for (const r of this.runtimes.values()) {
       if (r.restartTimer) {
         clearTimeout(r.restartTimer)
@@ -499,6 +506,8 @@ export class WorkspaceCoordinator {
         packetSubCount: 0,
         followingPacketsRpc: false,
         includeHeartbeatPackets: false,
+        aiTraceSubCount: 0,
+        followingAiTraceRpc: false,
         metricsHistory: [],
         errorPacketCount: 0,
         rpcDurationsMs: [],
@@ -559,12 +568,16 @@ export class WorkspaceCoordinator {
       conn.onPush("receivePacket", (pkt: any) => {
         this.enqueuePacketEvent(rec.key, pkt)
       })
+      conn.onPush("receiveAiTrace", (ev: any) => {
+        this.enqueueAiTraceEvent(rec.key, ev)
+      })
       conn.onClose(() => {
         if (rec.conn === conn) {
           rec.conn = undefined
           rec.activeConfigHash = undefined
           rec.followingRpc = false
           rec.followingPacketsRpc = false
+          rec.followingAiTraceRpc = false
           rec.latestMetrics = undefined
           rec.lastMetricsSample = undefined
           this.broadcastProjectsSnapshot().catch(() => {})
@@ -586,11 +599,16 @@ export class WorkspaceCoordinator {
           })
           .catch(() => {})
       }
+      if (rec.aiTraceSubCount > 0 && !rec.followingAiTraceRpc) {
+        rec.followingAiTraceRpc = true
+        await conn.call("ai.followTrace", { handle: "receiveAiTrace" }).catch(() => {})
+      }
       return true
     } catch {
       rec.conn = undefined
       rec.followingRpc = false
       rec.followingPacketsRpc = false
+      rec.followingAiTraceRpc = false
       return false
     }
   }
@@ -711,6 +729,85 @@ export class WorkspaceCoordinator {
         await rec.conn.call("unfollowPackets").catch(() => {})
       }
     }
+  }
+
+  private enqueueAiTraceEvent(projectKey: string, ev: any) {
+    if (!ev || typeof ev !== "object") return
+    const validStages = new Set([
+      "route",
+      "context",
+      "llm",
+      "tool",
+      "delegate",
+      "artifact",
+      "reply",
+      "error",
+    ])
+    const rawStage = String(ev.stage ?? "route")
+    const item: AiTraceEventDto = {
+      projectKey,
+      id: String(ev.id ?? ulid()),
+      ts: typeof ev.ts === "number" ? ev.ts : Date.now(),
+      sessionId: String(ev.sessionId ?? "default"),
+      scene: String(ev.scene ?? "default"),
+      stage: (validStages.has(rawStage) ? rawStage : "route") as AiTraceEventDto["stage"],
+      summary: String(ev.summary ?? ""),
+      ...(typeof ev.durationMs === "number" ? { durationMs: ev.durationMs } : {}),
+      ...(ev.providerId ? { providerId: String(ev.providerId) } : {}),
+      ...(ev.model ? { model: String(ev.model) } : {}),
+      ...(ev.tokenUsage && typeof ev.tokenUsage === "object" ? { tokenUsage: ev.tokenUsage } : {}),
+      ...(ev.payloadJson ? { payloadJson: String(ev.payloadJson) } : {}),
+    }
+    let list = this.aiTraceBatchBuffers.get(projectKey)
+    if (!list) {
+      list = []
+      this.aiTraceBatchBuffers.set(projectKey, list)
+    }
+    list.push(item)
+    if (!this.aiTraceFlushTimer) {
+      this.aiTraceFlushTimer = setTimeout(() => {
+        this.aiTraceFlushTimer = undefined
+        for (const [k, traces] of this.aiTraceBatchBuffers) {
+          if (traces.length) this.emit({ type: "ai_trace_batch", projectKey: k, traces })
+        }
+        this.aiTraceBatchBuffers.clear()
+      }, 40)
+    }
+  }
+
+  async subscribeProjectAiTrace(projectKey: string) {
+    const rec = this.runtimes.get(projectKey)
+    if (!rec) return
+    rec.aiTraceSubCount++
+    await this.attachManagerSocketIfRunning(rec)
+    if (rec.conn?.open && !rec.followingAiTraceRpc) {
+      rec.followingAiTraceRpc = true
+      await rec.conn.call("ai.followTrace", { handle: "receiveAiTrace" }).catch(() => {})
+    }
+  }
+
+  async unsubscribeProjectAiTrace(projectKey: string) {
+    const rec = this.runtimes.get(projectKey)
+    if (!rec) return
+    rec.aiTraceSubCount = Math.max(0, rec.aiTraceSubCount - 1)
+    if (rec.aiTraceSubCount === 0 && rec.conn?.open && rec.followingAiTraceRpc) {
+      rec.followingAiTraceRpc = false
+      await rec.conn.call("ai.unfollowTrace").catch(() => {})
+    }
+  }
+
+  async callAiRpc<T = any>(instanceName: string, method: string, params?: unknown): Promise<T> {
+    const safeName = assertSafeSegment(instanceName, "AI 实例名称")
+    const cfgFile = Path.join(this.projectDir("app", safeName), "config.yml")
+    if (!fss.existsSync(cfgFile)) {
+      throw Error(`未找到 AI 应用实例 App/${safeName}`)
+    }
+    const rec = this.ensureRuntimeRecord("app", safeName)
+    await this.attachManagerSocketIfRunning(rec)
+    if (!rec.conn?.open) {
+      throw Error(`AI 实例 App/${safeName} 当前未运行，请先启动该实例`)
+    }
+    return rec.conn.call<T>(method, params)
   }
 
   private async sampleRuntimeMetrics(
@@ -938,6 +1035,13 @@ export class WorkspaceCoordinator {
           (typeName.toLowerCase() === "philia-webui" && metrics?.pid === process.pid),
       )
 
+      const rawCaps = pluginInfo?.manifest?.capabilities ?? localPlugin?.manifest?.capabilities
+      const capabilities: string[] | undefined = Array.isArray(rawCaps)
+        ? rawCaps.map(String)
+        : typeName.toLowerCase() === "philia-app-ai"
+          ? ["ai"]
+          : undefined
+
       items.push({
         id: String(cfg.id ?? rec.key),
         kind: rec.kind,
@@ -956,6 +1060,7 @@ export class WorkspaceCoordinator {
           ? { restartAttemptCount: rec.restartAttempts.length }
           : {}),
         ...(metrics ? { metrics } : {}),
+        ...(capabilities?.length ? { capabilities } : {}),
       })
     }
 
@@ -2621,7 +2726,7 @@ export class WorkspaceCoordinator {
 
   async listPluginMarket(filter?: {
     runtime?: "typescript" | "rust"
-    kind?: "impl" | "app"
+    kind?: ProjectKind
     q?: string
   }): Promise<PluginMarketCatalogItemDto[]> {
     const [installed, remoteItems] = await Promise.all([

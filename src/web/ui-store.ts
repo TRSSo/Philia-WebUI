@@ -7,7 +7,7 @@ import type {
   TtyStateDto,
 } from "../shared/types.js"
 
-export type NavTab = "overview" | "config" | "topology" | "logs" | "tty" | "plugins"
+export type NavTab = "overview" | "config" | "topology" | "logs" | "tty" | "plugins" | "ai"
 
 export interface SelectedProjectRef {
   kind: ProjectKind

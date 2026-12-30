@@ -1,5 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query"
 import type { WsClientFrame, WsServerFrame } from "../shared/types.js"
+import { projectAiTraceStore } from "./ai-trace-buffer.js"
 import { projectLogStore } from "./log-buffer.js"
 import { projectPacketStore } from "./packet-buffer.js"
 import { useUiStore } from "./ui-store.js"
@@ -8,6 +9,7 @@ class RealtimeWsClient {
   private ws: WebSocket | null = null
   private activeLogSubs = new Map<string, { count: number; level: number }>()
   private activePacketSubs = new Map<string, { count: number; includeHeartbeat: boolean }>()
+  private activeAiTraceSubs = new Map<string, number>()
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private pingTimer: ReturnType<typeof setInterval> | null = null
   private stopped = true
@@ -79,6 +81,25 @@ class RealtimeWsClient {
     }
   }
 
+  subscribeAiTraces(projectKey: string): () => void {
+    const prev = this.activeAiTraceSubs.get(projectKey) ?? 0
+    if (prev === 0) {
+      this.activeAiTraceSubs.set(projectKey, 1)
+      this.send({ op: "subscribe_ai_trace", projectKey })
+    } else {
+      this.activeAiTraceSubs.set(projectKey, prev + 1)
+    }
+    return () => {
+      const cur = this.activeAiTraceSubs.get(projectKey) ?? 0
+      if (cur <= 1) {
+        this.activeAiTraceSubs.delete(projectKey)
+        this.send({ op: "unsubscribe_ai_trace", projectKey })
+      } else {
+        this.activeAiTraceSubs.set(projectKey, cur - 1)
+      }
+    }
+  }
+
   private send(frame: WsClientFrame) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(frame))
@@ -104,6 +125,9 @@ class RealtimeWsClient {
           projectKey,
           includeHeartbeat: info.includeHeartbeat,
         })
+      }
+      for (const projectKey of this.activeAiTraceSubs.keys()) {
+        this.send({ op: "subscribe_ai_trace", projectKey })
       }
       if (this.pingTimer) clearInterval(this.pingTimer)
       this.pingTimer = setInterval(() => {
@@ -145,6 +169,8 @@ class RealtimeWsClient {
         projectLogStore.appendBatch(frame.projectKey, frame.events)
       } else if (frame.type === "packet_batch") {
         projectPacketStore.appendBatch(frame.projectKey, frame.packets)
+      } else if (frame.type === "ai_trace_batch") {
+        projectAiTraceStore.appendBatch(frame.projectKey, frame.traces)
       }
     }
 

@@ -1,4 +1,23 @@
 import type {
+  AiApprovalDto,
+  AiArtifactDto,
+  AiBuiltinConfigDto,
+  AiDelegateDto,
+  AiGroupPolicyDto,
+  AiKnowledgeDocDto,
+  AiMcpServerDto,
+  AiMemoryDto,
+  AiOverviewDto,
+  AiPeerCapabilityDto,
+  AiPersonaDto,
+  AiPresetDto,
+  AiProviderDto,
+  AiProviderProtocol,
+  AiReminderDto,
+  AiRoutingDto,
+  AiSkillDto,
+  AiStickerDto,
+  AiTraceEventDto,
   AuditLogEntryDto,
   AuthRole,
   LogFileCategoryDto,
@@ -69,6 +88,8 @@ export interface ServerMetaDto {
   nodeVersion: string
   platform: string
 }
+
+const aiBase = (instance: string) => `/api/v1/ai/${encodeURIComponent(instance)}`
 
 export const api = {
   getSession: () =>
@@ -342,9 +363,14 @@ export const api = {
   getPlugins: async () =>
     (await requestJson<{ ok: true; plugins: PluginSummaryDto[] }>("/api/v1/plugins")).plugins,
 
-  getPluginMarket: async (opts?: { runtime?: "typescript" | "rust" | "all"; q?: string }) => {
+  getPluginMarket: async (opts?: {
+    runtime?: "typescript" | "rust" | "all"
+    kind?: ProjectKind | "all"
+    q?: string
+  }) => {
     const params = new URLSearchParams()
     if (opts?.runtime && opts.runtime !== "all") params.set("runtime", opts.runtime)
+    if (opts?.kind && opts.kind !== "all") params.set("kind", opts.kind)
     if (opts?.q?.trim()) params.set("q", opts.q.trim())
     const qs = params.toString()
     return (
@@ -356,10 +382,12 @@ export const api = {
 
   getPluginMarketWithMeta: async (opts?: {
     runtime?: "typescript" | "rust" | "all"
+    kind?: ProjectKind | "all"
     q?: string
   }) => {
     const params = new URLSearchParams()
     if (opts?.runtime && opts.runtime !== "all") params.set("runtime", opts.runtime)
+    if (opts?.kind && opts.kind !== "all") params.set("kind", opts.kind)
     if (opts?.q?.trim()) params.set("q", opts.q.trim())
     const qs = params.toString()
     return requestJson<{
@@ -483,4 +511,345 @@ export const api = {
         body: JSON.stringify(payload),
       })
     ).tty,
+
+  // ---- Philia-App-AI Control-Plane API ----
+  ai: {
+    getOverview: async (instance: string) =>
+      (await requestJson<{ ok: true; overview: AiOverviewDto }>(`${aiBase(instance)}/overview`))
+        .overview,
+
+    listProviders: async (instance: string) =>
+      (await requestJson<{ ok: true; providers: AiProviderDto[] }>(`${aiBase(instance)}/providers`))
+        .providers,
+
+    upsertProvider: async (
+      instance: string,
+      payload: {
+        id?: string
+        name: string
+        protocol: AiProviderProtocol
+        baseUrl: string
+        apiKey?: string
+        defaultModel: string
+        models?: string[]
+        enabled?: boolean
+        allowLocalhost?: boolean
+      },
+    ) =>
+      (
+        await requestJson<{ ok: true; provider: AiProviderDto }>(`${aiBase(instance)}/providers`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        })
+      ).provider,
+
+    deleteProvider: (instance: string, id: string) =>
+      requestJson<{ ok: true; deleted: boolean }>(
+        `${aiBase(instance)}/providers/${encodeURIComponent(id)}`,
+        { method: "DELETE" },
+      ),
+
+    probeProvider: (
+      instance: string,
+      payload: { providerId?: string; provider?: Record<string, unknown> },
+    ) =>
+      requestJson<{ ok: true; latencyMs: number; models: string[]; error?: string }>(
+        `${aiBase(instance)}/providers/probe`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      ),
+
+    getRouting: async (instance: string) =>
+      (await requestJson<{ ok: true; routing: AiRoutingDto }>(`${aiBase(instance)}/routing`))
+        .routing,
+
+    saveRouting: async (instance: string, routing: Partial<AiRoutingDto>) =>
+      (
+        await requestJson<{ ok: true; routing: AiRoutingDto }>(`${aiBase(instance)}/routing`, {
+          method: "PUT",
+          body: JSON.stringify(routing),
+        })
+      ).routing,
+
+    getBuiltinConfig: async (instance: string) =>
+      (await requestJson<{ ok: true; config: AiBuiltinConfigDto }>(`${aiBase(instance)}/builtins`))
+        .config,
+
+    saveBuiltinConfig: async (instance: string, payload: Record<string, unknown>) =>
+      (
+        await requestJson<{ ok: true; config: AiBuiltinConfigDto }>(
+          `${aiBase(instance)}/builtins`,
+          {
+            method: "PUT",
+            body: JSON.stringify(payload),
+          },
+        )
+      ).config,
+
+    listPresets: async (instance: string) =>
+      (await requestJson<{ ok: true; presets: AiPresetDto[] }>(`${aiBase(instance)}/presets`))
+        .presets,
+
+    applyPreset: (instance: string, id: string) =>
+      requestJson<{
+        ok: boolean
+        presetId: string
+        kind?: string
+        targetId?: string
+        error?: string
+      }>(`${aiBase(instance)}/presets/${encodeURIComponent(id)}/apply`, { method: "POST" }),
+
+    listReminders: async (instance: string, status?: string) => {
+      const qs = status ? `?status=${encodeURIComponent(status)}` : ""
+      return (
+        await requestJson<{ ok: true; reminders: AiReminderDto[] }>(
+          `${aiBase(instance)}/reminders${qs}`,
+        )
+      ).reminders
+    },
+
+    deleteReminder: (instance: string, id: string) =>
+      requestJson<{ ok: true; deleted: boolean }>(
+        `${aiBase(instance)}/reminders/${encodeURIComponent(id)}`,
+        { method: "DELETE" },
+      ),
+
+    listPersonas: async (instance: string) =>
+      (await requestJson<{ ok: true; personas: AiPersonaDto[] }>(`${aiBase(instance)}/personas`))
+        .personas,
+
+    upsertPersona: async (
+      instance: string,
+      payload: {
+        id?: string
+        name: string
+        prompt: string
+        temperature?: number
+        voiceEnabled?: boolean
+      },
+    ) =>
+      (
+        await requestJson<{ ok: true; persona: AiPersonaDto }>(`${aiBase(instance)}/personas`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        })
+      ).persona,
+
+    deletePersona: (instance: string, id: string) =>
+      requestJson<{ ok: true; deleted: boolean }>(
+        `${aiBase(instance)}/personas/${encodeURIComponent(id)}`,
+        { method: "DELETE" },
+      ),
+
+    listGroupPolicies: async (instance: string) =>
+      (await requestJson<{ ok: true; policies: AiGroupPolicyDto[] }>(`${aiBase(instance)}/groups`))
+        .policies,
+
+    saveGroupPolicy: async (
+      instance: string,
+      groupId: string,
+      payload: Partial<AiGroupPolicyDto>,
+    ) =>
+      (
+        await requestJson<{ ok: true; policy: AiGroupPolicyDto }>(
+          `${aiBase(instance)}/groups/${encodeURIComponent(groupId)}`,
+          {
+            method: "PUT",
+            body: JSON.stringify(payload),
+          },
+        )
+      ).policy,
+
+    deleteGroupPolicy: (instance: string, groupId: string) =>
+      requestJson<{ ok: true; deleted: boolean }>(
+        `${aiBase(instance)}/groups/${encodeURIComponent(groupId)}`,
+        { method: "DELETE" },
+      ),
+
+    listDelegates: async (instance: string) =>
+      (await requestJson<{ ok: true; delegates: AiDelegateDto[] }>(`${aiBase(instance)}/delegates`))
+        .delegates,
+
+    upsertDelegate: async (instance: string, payload: Partial<AiDelegateDto>) =>
+      (
+        await requestJson<{ ok: true; delegate: AiDelegateDto }>(`${aiBase(instance)}/delegates`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        })
+      ).delegate,
+
+    deleteDelegate: (instance: string, id: string) =>
+      requestJson<{ ok: true; deleted: boolean }>(
+        `${aiBase(instance)}/delegates/${encodeURIComponent(id)}`,
+        { method: "DELETE" },
+      ),
+
+    discoverPeerCapabilities: async (instance: string) =>
+      (
+        await requestJson<{ ok: true; capabilities: AiPeerCapabilityDto[] }>(
+          `${aiBase(instance)}/capabilities`,
+        )
+      ).capabilities,
+
+    listMcpServers: async (instance: string) =>
+      (await requestJson<{ ok: true; servers: AiMcpServerDto[] }>(`${aiBase(instance)}/mcp`))
+        .servers,
+
+    upsertMcpServer: async (instance: string, payload: Partial<AiMcpServerDto>) =>
+      (
+        await requestJson<{ ok: true; server: AiMcpServerDto }>(`${aiBase(instance)}/mcp`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        })
+      ).server,
+
+    deleteMcpServer: (instance: string, id: string) =>
+      requestJson<{ ok: true; deleted: boolean }>(
+        `${aiBase(instance)}/mcp/${encodeURIComponent(id)}`,
+        { method: "DELETE" },
+      ),
+
+    syncMcpServer: (instance: string, id: string) =>
+      requestJson<{
+        ok: true
+        tools: Array<{ name: string; description: string }>
+        error?: string
+      }>(`${aiBase(instance)}/mcp/${encodeURIComponent(id)}/sync`, { method: "POST" }),
+
+    listSkills: async (instance: string) =>
+      (await requestJson<{ ok: true; skills: AiSkillDto[] }>(`${aiBase(instance)}/skills`)).skills,
+
+    upsertSkill: async (instance: string, payload: Partial<AiSkillDto>) =>
+      (
+        await requestJson<{ ok: true; skill: AiSkillDto }>(`${aiBase(instance)}/skills`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        })
+      ).skill,
+
+    toggleSkill: (instance: string, id: string, enabled: boolean) =>
+      requestJson<{ ok: true; updated: boolean }>(
+        `${aiBase(instance)}/skills/${encodeURIComponent(id)}/toggle`,
+        {
+          method: "POST",
+          body: JSON.stringify({ enabled }),
+        },
+      ),
+
+    deleteSkill: (instance: string, id: string) =>
+      requestJson<{ ok: true; deleted: boolean }>(
+        `${aiBase(instance)}/skills/${encodeURIComponent(id)}`,
+        { method: "DELETE" },
+      ),
+
+    listKnowledge: async (instance: string) =>
+      (
+        await requestJson<{ ok: true; documents: AiKnowledgeDocDto[] }>(
+          `${aiBase(instance)}/knowledge`,
+        )
+      ).documents,
+
+    upsertKnowledge: async (
+      instance: string,
+      payload: { id?: string; title: string; content: string; tags?: string[] },
+    ) =>
+      (
+        await requestJson<{ ok: true; document: AiKnowledgeDocDto }>(
+          `${aiBase(instance)}/knowledge`,
+          {
+            method: "POST",
+            body: JSON.stringify(payload),
+          },
+        )
+      ).document,
+
+    deleteKnowledge: (instance: string, id: string) =>
+      requestJson<{ ok: true; deleted: boolean }>(
+        `${aiBase(instance)}/knowledge/${encodeURIComponent(id)}`,
+        { method: "DELETE" },
+      ),
+
+    reindexKnowledge: (instance: string) =>
+      requestJson<{ ok: true; indexed: number; embedded: number }>(
+        `${aiBase(instance)}/knowledge/reindex`,
+        { method: "POST" },
+      ),
+
+    listMemory: async (instance: string, opts?: { scope?: string; status?: string }) => {
+      const params = new URLSearchParams()
+      if (opts?.scope) params.set("scope", opts.scope)
+      if (opts?.status) params.set("status", opts.status)
+      const qs = params.toString()
+      return (
+        await requestJson<{ ok: true; memories: AiMemoryDto[] }>(
+          `${aiBase(instance)}/memory${qs ? `?${qs}` : ""}`,
+        )
+      ).memories
+    },
+
+    deleteMemory: (instance: string, id: string) =>
+      requestJson<{ ok: true; deleted: boolean }>(
+        `${aiBase(instance)}/memory/${encodeURIComponent(id)}`,
+        { method: "DELETE" },
+      ),
+
+    listStickers: async (instance: string) =>
+      (await requestJson<{ ok: true; stickers: AiStickerDto[] }>(`${aiBase(instance)}/stickers`))
+        .stickers,
+
+    upsertSticker: async (instance: string, payload: Partial<AiStickerDto>) =>
+      requestJson<{ ok: true; sticker: AiStickerDto; deduplicated: boolean }>(
+        `${aiBase(instance)}/stickers`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      ),
+
+    deleteSticker: (instance: string, id: string) =>
+      requestJson<{ ok: true; deleted: boolean }>(
+        `${aiBase(instance)}/stickers/${encodeURIComponent(id)}`,
+        { method: "DELETE" },
+      ),
+
+    listArtifacts: async (instance: string) =>
+      (await requestJson<{ ok: true; artifacts: AiArtifactDto[] }>(`${aiBase(instance)}/artifacts`))
+        .artifacts,
+
+    getArtifactContentUrl: (instance: string, id: string) =>
+      `${aiBase(instance)}/artifacts/${encodeURIComponent(id)}/content`,
+
+    deleteArtifact: (instance: string, id: string) =>
+      requestJson<{ ok: true; deleted: boolean }>(
+        `${aiBase(instance)}/artifacts/${encodeURIComponent(id)}`,
+        { method: "DELETE" },
+      ),
+
+    listApprovals: async (instance: string, status?: string) => {
+      const qs = status ? `?status=${encodeURIComponent(status)}` : ""
+      return (
+        await requestJson<{ ok: true; approvals: AiApprovalDto[] }>(
+          `${aiBase(instance)}/approvals${qs}`,
+        )
+      ).approvals
+    },
+
+    resolveApproval: (instance: string, id: string, approve: boolean) =>
+      requestJson<{ ok: true; approval?: AiApprovalDto; error?: string }>(
+        `${aiBase(instance)}/approvals/${encodeURIComponent(id)}/resolve`,
+        {
+          method: "POST",
+          body: JSON.stringify({ approve }),
+        },
+      ),
+
+    listTraces: async (instance: string, limit = 80) =>
+      (
+        await requestJson<{ ok: true; traces: AiTraceEventDto[] }>(
+          `${aiBase(instance)}/traces?limit=${limit}`,
+        )
+      ).traces,
+  },
 }
