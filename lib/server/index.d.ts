@@ -17,6 +17,14 @@ export interface StartWebUiOptions {
     sessionTtlHours?: number;
     restartBaseDelayMs?: number;
 }
+export interface BrowserCommand {
+    cmd: string;
+    args: string[];
+}
+export declare function formatDisplayHost(rawHost: string): string;
+export declare function normalizeBrowserUrl(rawUrl: string): string | null;
+export declare function resolveBrowserCommand(url: string, platform?: NodeJS.Platform, env?: NodeJS.ProcessEnv): BrowserCommand | null;
+export declare function openBrowser(url: string): boolean;
 export interface WebUiServerHandle {
     url: string;
     loginUrl: string;
