@@ -5,7 +5,13 @@ import http from "node:http"
 import os from "node:os"
 import Path from "node:path"
 import { test } from "node:test"
-import { startWebUiServer } from "../lib/server/index.js"
+import { parseWebUiBinArgs } from "../lib/bin.js"
+import {
+  formatDisplayHost,
+  normalizeBrowserUrl,
+  resolveBrowserCommand,
+  startWebUiServer,
+} from "../lib/server/index.js"
 
 function extractCookie(setCookie) {
   if (!setCookie) return ""
@@ -494,4 +500,35 @@ test("plugin market surfaces remoteRegistryWarning when remote registry fails", 
     await new Promise(resolve => badServer.close(resolve))
     await fs.rm(root, { recursive: true, force: true })
   }
+})
+
+test("formatDisplayHost, parseWebUiBinArgs, and resolveBrowserCommand handle Windows query URLs and IPv6/wildcard hosts", () => {
+  assert.equal(formatDisplayHost(""), "127.0.0.1")
+  assert.equal(formatDisplayHost("0.0.0.0"), "127.0.0.1")
+  assert.equal(formatDisplayHost("::"), "127.0.0.1")
+  assert.equal(formatDisplayHost("[::]"), "127.0.0.1")
+  assert.equal(formatDisplayHost("  ::1  "), "[::1]")
+  assert.equal(formatDisplayHost("[::1]"), "[::1]")
+  assert.equal(formatDisplayHost("192.168.1.10"), "192.168.1.10")
+
+  const binParsed = parseWebUiBinArgs(
+    ["--host", "::", "-p", "2530", "-c", "Project/WebUI/config.yml", "--root", ".", "--open"],
+    "/workspace/philia",
+  )
+  assert.equal(binParsed.host, "::")
+  assert.equal(binParsed.port, 2530)
+  assert.equal(binParsed.configPath, "/workspace/philia/Project/WebUI/config.yml")
+  assert.equal(binParsed.workspaceRoot, "/workspace/philia")
+  assert.equal(binParsed.open, true)
+
+  const magicUrl = "http://127.0.0.1:2530/?token=tok_123&next=home"
+  assert.deepEqual(resolveBrowserCommand(magicUrl, "win32", { SystemRoot: "C:\\Windows" }), {
+    cmd: "C:\\Windows\\System32\\rundll32.exe",
+    args: ["url.dll,FileProtocolHandler", magicUrl],
+  })
+  assert.equal(
+    normalizeBrowserUrl("http://[::]:2530/?token=tok_123"),
+    "http://127.0.0.1:2530/?token=tok_123",
+  )
+  assert.equal(resolveBrowserCommand("file:///C:/Windows/win.ini", "win32", {}), null)
 })

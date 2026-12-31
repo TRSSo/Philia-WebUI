@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process"
 import fss from "node:fs"
 import fs from "node:fs/promises"
 import type { Server as HttpServer } from "node:http"
@@ -36,6 +37,89 @@ export interface StartWebUiOptions {
   pluginRegistryUrl?: string
   sessionTtlHours?: number
   restartBaseDelayMs?: number
+}
+
+export interface BrowserCommand {
+  cmd: string
+  args: string[]
+}
+
+function hasUnsafeUrlChars(value: string): boolean {
+  if (/[\s"']/.test(value)) return true
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
+export function formatDisplayHost(rawHost: string): string {
+  const trimmed = (rawHost ?? "").trim()
+  const bare = trimmed.replace(/^\[|\]$/g, "")
+  const lower = bare.toLowerCase()
+  if (!lower || lower === "0.0.0.0" || lower === "::" || lower === "0:0:0:0:0:0:0:0") {
+    return "127.0.0.1"
+  }
+  return bare.includes(":") ? `[${bare}]` : bare
+}
+
+export function normalizeBrowserUrl(rawUrl: string): string | null {
+  if (typeof rawUrl !== "string") return null
+  const trimmed = rawUrl.trim()
+  if (!trimmed || hasUnsafeUrlChars(trimmed)) return null
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return null
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null
+  }
+  const bareHost = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase()
+  if (!bareHost || bareHost === "0.0.0.0" || bareHost === "::" || bareHost === "0:0:0:0:0:0:0:0") {
+    parsed.hostname = "127.0.0.1"
+  }
+  return parsed.toString()
+}
+
+export function resolveBrowserCommand(
+  url: string,
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): BrowserCommand | null {
+  const safeUrl = normalizeBrowserUrl(url)
+  if (!safeUrl) return null
+  if (platform === "win32") {
+    const sysRoot = (env.SystemRoot || env.WINDIR || "").trim().replace(/[\\/]+$/, "")
+    const cmd = sysRoot ? `${sysRoot}\\System32\\rundll32.exe` : "rundll32.exe"
+    return {
+      cmd,
+      args: ["url.dll,FileProtocolHandler", safeUrl],
+    }
+  }
+  if (platform === "darwin") {
+    return { cmd: "open", args: [safeUrl] }
+  }
+  return { cmd: "xdg-open", args: [safeUrl] }
+}
+
+export function openBrowser(url: string): boolean {
+  if (process.env.CI) return false
+  const spec = resolveBrowserCommand(url)
+  if (!spec) return false
+  try {
+    const child = spawn(spec.cmd, spec.args, {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    })
+    child.on("error", () => {})
+    child.unref()
+    return true
+  } catch {
+    return false
+  }
 }
 
 export interface WebUiServerHandle {
@@ -1285,7 +1369,7 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     })
   })
 
-  const displayHost = serverCfg.host === "0.0.0.0" ? "127.0.0.1" : serverCfg.host
+  const displayHost = formatDisplayHost(serverCfg.host)
   const url = `http://${displayHost}:${boundPort}`
   const loginUrl = `${url}/?token=${encodeURIComponent(serverCfg.access_token)}`
 
