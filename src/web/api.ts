@@ -1,23 +1,31 @@
 import type {
   AiApprovalDto,
   AiArtifactDto,
+  AiBotMoodDto,
   AiBuiltinConfigDto,
   AiDelegateDto,
+  AiDryRunResultDto,
   AiGroupPolicyDto,
   AiKnowledgeDocDto,
   AiMcpServerDto,
   AiMemoryDto,
   AiOverviewDto,
   AiPeerCapabilityDto,
+  AiPersonaBindingDto,
   AiPersonaDto,
+  AiPersonaTemplateDto,
   AiPresetDto,
   AiProviderDto,
   AiProviderProtocol,
+  AiRelationshipDto,
   AiReminderDto,
   AiRoutingDto,
   AiSkillDto,
+  AiStickerCandidateDto,
   AiStickerDto,
+  AiTelemetrySummaryDto,
   AiTraceEventDto,
+  AiUserProfileDto,
   AuditLogEntryDto,
   AuthRole,
   LogFileCategoryDto,
@@ -518,6 +526,13 @@ export const api = {
       (await requestJson<{ ok: true; overview: AiOverviewDto }>(`${aiBase(instance)}/overview`))
         .overview,
 
+    getTelemetrySummary: async (instance: string, limit = 500) =>
+      (
+        await requestJson<{ ok: true; telemetry: AiTelemetrySummaryDto }>(
+          `${aiBase(instance)}/telemetry?limit=${limit}`,
+        )
+      ).telemetry,
+
     listProviders: async (instance: string) =>
       (await requestJson<{ ok: true; providers: AiProviderDto[] }>(`${aiBase(instance)}/providers`))
         .providers,
@@ -620,14 +635,68 @@ export const api = {
       (await requestJson<{ ok: true; personas: AiPersonaDto[] }>(`${aiBase(instance)}/personas`))
         .personas,
 
-    upsertPersona: async (
+    listPersonaTemplates: async (instance: string) =>
+      (
+        await requestJson<{ ok: true; templates: AiPersonaTemplateDto[] }>(
+          `${aiBase(instance)}/personas/templates`,
+        )
+      ).templates,
+
+    applyPersonaTemplate: (
+      instance: string,
+      id: string,
+      opts?: { targetId?: string; bindGlobal?: boolean },
+    ) =>
+      requestJson<{ ok: boolean; persona?: AiPersonaDto; error?: string }>(
+        `${aiBase(instance)}/personas/templates/${encodeURIComponent(id)}/apply`,
+        {
+          method: "POST",
+          body: JSON.stringify(opts ?? {}),
+        },
+      ),
+
+    listPersonaBindings: async (instance: string, scopeType?: string) => {
+      const qs = scopeType ? `?scopeType=${encodeURIComponent(scopeType)}` : ""
+      return (
+        await requestJson<{ ok: true; bindings: AiPersonaBindingDto[] }>(
+          `${aiBase(instance)}/personas/bindings${qs}`,
+        )
+      ).bindings
+    },
+
+    setPersonaBinding: async (
       instance: string,
       payload: {
-        id?: string
+        scopeType: "group" | "user" | "global"
+        scopeId: string
+        personaId: string
+      },
+    ) =>
+      (
+        await requestJson<{ ok: true; binding: AiPersonaBindingDto }>(
+          `${aiBase(instance)}/personas/bindings`,
+          {
+            method: "POST",
+            body: JSON.stringify(payload),
+          },
+        )
+      ).binding,
+
+    deletePersonaBinding: (
+      instance: string,
+      scopeType: "group" | "user" | "global",
+      scopeId: string,
+    ) =>
+      requestJson<{ ok: true; deleted: boolean }>(
+        `${aiBase(instance)}/personas/bindings?scopeType=${encodeURIComponent(scopeType)}&scopeId=${encodeURIComponent(scopeId)}`,
+        { method: "DELETE" },
+      ),
+
+    upsertPersona: async (
+      instance: string,
+      payload: Partial<AiPersonaDto> & {
         name: string
         prompt: string
-        temperature?: number
-        voiceEnabled?: boolean
       },
     ) =>
       (
@@ -642,6 +711,25 @@ export const api = {
         `${aiBase(instance)}/personas/${encodeURIComponent(id)}`,
         { method: "DELETE" },
       ),
+
+    dryRunChat: async (
+      instance: string,
+      payload: {
+        scene?: "group" | "private"
+        groupId?: string
+        userId?: string
+        userName?: string
+        personaId?: string
+        userText: string
+        executeLlm?: boolean
+      },
+    ) =>
+      (
+        await requestJson<{ ok: true; result: AiDryRunResultDto }>(`${aiBase(instance)}/dry-run`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        })
+      ).result,
 
     listGroupPolicies: async (instance: string) =>
       (await requestJson<{ ok: true; policies: AiGroupPolicyDto[] }>(`${aiBase(instance)}/groups`))
@@ -777,10 +865,14 @@ export const api = {
         { method: "POST" },
       ),
 
-    listMemory: async (instance: string, opts?: { scope?: string; status?: string }) => {
+    listMemory: async (
+      instance: string,
+      opts?: { scope?: string; status?: string; kind?: string },
+    ) => {
       const params = new URLSearchParams()
       if (opts?.scope) params.set("scope", opts.scope)
       if (opts?.status) params.set("status", opts.status)
+      if (opts?.kind) params.set("kind", opts.kind)
       const qs = params.toString()
       return (
         await requestJson<{ ok: true; memories: AiMemoryDto[] }>(
@@ -789,15 +881,126 @@ export const api = {
       ).memories
     },
 
+    upsertMemory: async (
+      instance: string,
+      payload: {
+        id?: string
+        scope?: string
+        kind?: string
+        slotKey?: string | null
+        subjectUserId?: string
+        importance?: number
+        status?: AiMemoryDto["status"]
+        content: string
+      },
+    ) =>
+      (
+        await requestJson<{ ok: true; memory: AiMemoryDto }>(`${aiBase(instance)}/memory`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        })
+      ).memory,
+
+    setMemoryStatus: async (instance: string, id: string, status: AiMemoryDto["status"]) =>
+      (
+        await requestJson<{ ok: true; memory: AiMemoryDto }>(
+          `${aiBase(instance)}/memory/${encodeURIComponent(id)}/status`,
+          {
+            method: "POST",
+            body: JSON.stringify({ status }),
+          },
+        )
+      ).memory,
+
     deleteMemory: (instance: string, id: string) =>
       requestJson<{ ok: true; deleted: boolean }>(
         `${aiBase(instance)}/memory/${encodeURIComponent(id)}`,
         { method: "DELETE" },
       ),
 
+    listUserProfiles: async (instance: string, scope?: string) => {
+      const qs = scope ? `?scope=${encodeURIComponent(scope)}` : ""
+      return (
+        await requestJson<{ ok: true; profiles: AiUserProfileDto[] }>(
+          `${aiBase(instance)}/profiles${qs}`,
+        )
+      ).profiles
+    },
+
+    upsertUserProfile: async (
+      instance: string,
+      payload: {
+        scope: string
+        userId: string
+        displayName?: string
+        summaryText: string
+        traits?: string[]
+        preferences?: string[]
+        topics?: string[]
+      },
+    ) =>
+      (
+        await requestJson<{ ok: true; profile: AiUserProfileDto }>(`${aiBase(instance)}/profiles`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        })
+      ).profile,
+
+    deleteUserProfile: (instance: string, scope: string, userId: string) =>
+      requestJson<{ ok: true; deleted: boolean }>(
+        `${aiBase(instance)}/profiles?scope=${encodeURIComponent(scope)}&userId=${encodeURIComponent(userId)}`,
+        { method: "DELETE" },
+      ),
+
+    listRelationships: async (instance: string, scope?: string) => {
+      const qs = scope ? `?scope=${encodeURIComponent(scope)}` : ""
+      return (
+        await requestJson<{ ok: true; relationships: AiRelationshipDto[] }>(
+          `${aiBase(instance)}/relationships${qs}`,
+        )
+      ).relationships
+    },
+
+    upsertRelationship: async (
+      instance: string,
+      payload: {
+        scope: string
+        userId: string
+        userName?: string
+        affinity?: number
+        customNickname?: string
+        impressionTags?: string[]
+      },
+    ) =>
+      (
+        await requestJson<{ ok: true; relationship: AiRelationshipDto }>(
+          `${aiBase(instance)}/relationships`,
+          {
+            method: "POST",
+            body: JSON.stringify(payload),
+          },
+        )
+      ).relationship,
+
+    getMoodState: async (instance: string, scope = "global_public") =>
+      (
+        await requestJson<{ ok: true; mood: AiBotMoodDto }>(
+          `${aiBase(instance)}/mood?scope=${encodeURIComponent(scope)}`,
+        )
+      ).mood,
+
     listStickers: async (instance: string) =>
       (await requestJson<{ ok: true; stickers: AiStickerDto[] }>(`${aiBase(instance)}/stickers`))
         .stickers,
+
+    listStickerCandidates: async (instance: string, scope?: string) => {
+      const qs = scope ? `?scope=${encodeURIComponent(scope)}` : ""
+      return (
+        await requestJson<{ ok: true; candidates: AiStickerCandidateDto[] }>(
+          `${aiBase(instance)}/stickers/candidates${qs}`,
+        )
+      ).candidates
+    },
 
     upsertSticker: async (instance: string, payload: Partial<AiStickerDto>) =>
       requestJson<{ ok: true; sticker: AiStickerDto; deduplicated: boolean }>(

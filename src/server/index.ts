@@ -816,6 +816,14 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     return c.json({ ok: true, overview })
   })
 
+  app.get("/api/v1/ai/:instance/telemetry", async c => {
+    const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.getTelemetrySummary", {
+      limit,
+    })
+    return c.json({ ok: true, ...res })
+  })
+
   app.get("/api/v1/ai/:instance/providers", async c => {
     const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listProviders")
     return c.json({ ok: true, ...res })
@@ -902,6 +910,44 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     return c.json({ ok: true, ...res })
   })
 
+  app.get("/api/v1/ai/:instance/personas/templates", async c => {
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listPersonaTemplates")
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/personas/templates/:id/apply", async c => {
+    const body = await c.req.json<Record<string, unknown>>().catch(() => ({}))
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.applyPersonaTemplate", {
+      ...body,
+      templateId: c.req.param("id"),
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/personas/bindings", async c => {
+    const scopeType = c.req.query("scopeType") || undefined
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listPersonaBindings", {
+      scopeType,
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/personas/bindings", async c => {
+    const body = await c.req.json<Record<string, unknown>>()
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.setPersonaBinding", body)
+    return c.json({ ok: true, ...res })
+  })
+
+  app.delete("/api/v1/ai/:instance/personas/bindings", async c => {
+    const scopeType = c.req.query("scopeType") || "global"
+    const scopeId = c.req.query("scopeId") || "default"
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.deletePersonaBinding", {
+      scopeType,
+      scopeId,
+    })
+    return c.json({ ok: true, ...res })
+  })
+
   app.post("/api/v1/ai/:instance/personas", async c => {
     const body = await c.req.json<Record<string, unknown>>()
     const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.upsertPersona", body)
@@ -913,6 +959,12 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
       id: c.req.param("id"),
     })
     return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/dry-run", async c => {
+    const body = await c.req.json<Record<string, unknown>>()
+    const result = await coordinator.callAiRpc(c.req.param("instance"), "ai.dryRunChat", body)
+    return c.json({ ok: true, result })
   })
 
   app.get("/api/v1/ai/:instance/groups", async c => {
@@ -1037,11 +1089,28 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
   app.get("/api/v1/ai/:instance/memory", async c => {
     const scope = c.req.query("scope") || undefined
     const status = c.req.query("status") || undefined
+    const kind = c.req.query("kind") || undefined
     const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined
     const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listMemory", {
       scope,
       status,
+      kind,
       limit,
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/memory", async c => {
+    const body = await c.req.json<Record<string, unknown>>()
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.upsertMemory", body)
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/memory/:id/status", async c => {
+    const body = await c.req.json<{ status?: string }>()
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.setMemoryStatus", {
+      id: c.req.param("id"),
+      status: body.status,
     })
     return c.json({ ok: true, ...res })
   })
@@ -1053,10 +1122,72 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     return c.json({ ok: true, ...res })
   })
 
+  app.get("/api/v1/ai/:instance/profiles", async c => {
+    const scope = c.req.query("scope") || undefined
+    const userId = c.req.query("userId") || undefined
+    const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listUserProfiles", {
+      scope,
+      userId,
+      limit,
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/profiles", async c => {
+    const body = await c.req.json<Record<string, unknown>>()
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.upsertUserProfile", body)
+    return c.json({ ok: true, ...res })
+  })
+
+  app.delete("/api/v1/ai/:instance/profiles", async c => {
+    const scope = c.req.query("scope") || ""
+    const userId = c.req.query("userId") || ""
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.deleteUserProfile", {
+      scope,
+      userId,
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/relationships", async c => {
+    const scope = c.req.query("scope") || undefined
+    const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listRelationships", {
+      scope,
+      limit,
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.post("/api/v1/ai/:instance/relationships", async c => {
+    const body = await c.req.json<Record<string, unknown>>()
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.upsertRelationship", body)
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/mood", async c => {
+    const scope = c.req.query("scope") || "global_public"
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.getMoodState", {
+      scope,
+    })
+    return c.json({ ok: true, ...res })
+  })
+
   app.get("/api/v1/ai/:instance/stickers", async c => {
     const scope = c.req.query("scope") || undefined
     const status = c.req.query("status") || undefined
     const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listStickers", {
+      scope,
+      status,
+    })
+    return c.json({ ok: true, ...res })
+  })
+
+  app.get("/api/v1/ai/:instance/stickers/candidates", async c => {
+    const scope = c.req.query("scope") || undefined
+    const status = c.req.query("status") || undefined
+    const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.listStickerCandidates", {
       scope,
       status,
     })

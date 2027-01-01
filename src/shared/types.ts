@@ -411,6 +411,8 @@ export interface TtyStateDto {
 export type AiProviderProtocol =
   "openai" | "openai-responses" | "gemini" | "anthropic" | "openai-compat"
 
+export type AiGroupSocialStyle = "strict_helper" | "natural_peer" | "lively_companion"
+
 export interface AiProviderDto {
   id: string
   name: string
@@ -450,9 +452,56 @@ export interface AiRoutingDto {
 export interface AiPersonaDto {
   id: string
   name: string
+  tagline?: string
   prompt: string
   temperature: number
   voiceEnabled: boolean
+  identity?: {
+    roleTitle?: string
+    background?: string
+    coreValues?: string[]
+    boundaries?: string[]
+  }
+  voice?: {
+    tone?: string
+    pacing?: string
+    catchphrases?: string[]
+    bannedCliches?: string[]
+    maxEmojiPerTurn?: number
+  }
+  examples?: Array<{
+    user: string
+    assistant: string
+    scene?: "group" | "private"
+  }>
+  register?: {
+    groupStyle?: string
+    privateStyle?: string
+    seriousTaskRule?: string
+  }
+  aliases?: string[]
+  interestTags?: string[]
+  compiledHash?: string
+  isBuiltin?: boolean
+  updatedAt: number
+}
+
+export interface AiPersonaTemplateDto {
+  id: string
+  category: string
+  name: string
+  tagline: string
+  prompt: string
+  temperature?: number
+  aliases?: string[]
+  interestTags?: string[]
+}
+
+export interface AiPersonaBindingDto {
+  scopeType: "group" | "user" | "global"
+  scopeId: string
+  personaId: string
+  updatedBy: string
   updatedAt: number
 }
 
@@ -461,6 +510,11 @@ export interface AiGroupPolicyDto {
   personaId?: string
   triggerMode: "mention" | "prefix" | "ambient" | "disabled"
   ambientEnabled: boolean
+  groupStyle?: AiGroupSocialStyle
+  showProfileInGroup?: boolean
+  stickerLearningEnabled?: boolean
+  slangMiningEnabled?: boolean
+  pokeEnabled?: boolean
   enabledDelegates: string[]
   enabledSkills: string[]
   rateLimitPerMin: number
@@ -493,6 +547,7 @@ export interface AiBuiltinConfigDto {
     scheduleReminder: boolean
     sendSticker: boolean
     generateImage: boolean
+    groupRecap?: boolean
   }
   webSearch: {
     provider: AiWebSearchProvider
@@ -532,6 +587,8 @@ export interface AiReminderDto {
   creatorId: string
   message: string
   fireAt: number
+  recurrence?: string
+  personaVoiced?: boolean
   status: "pending" | "fired" | "cancelled" | "expired"
   createdAt: number
 }
@@ -589,13 +646,55 @@ export interface AiMemoryDto {
   scope: string
   kind: string
   content: string
+  slotKey?: string
+  subjectUserId?: string
   sourceUserId?: string
   sourceRole: string
   trustScore: number
+  importance?: number
   evidenceCount: number
   authors: string[]
-  status: "active" | "staged" | "quarantined"
+  status: "active" | "staged" | "quarantined" | "superseded"
+  supersededBy?: string
+  expiresAt?: number
   createdAt: number
+  updatedAt: number
+}
+
+export interface AiUserProfileDto {
+  scope: string
+  userId: string
+  displayName: string
+  summaryText: string
+  traits: string[]
+  preferences: string[]
+  topics: string[]
+  sourceMemoryCount: number
+  version: number
+  updatedAt: number
+}
+
+export interface AiRelationshipDto {
+  scope: string
+  userId: string
+  userName: string
+  affinity: number
+  stage: "guarded" | "stranger" | "familiar" | "banter" | "close"
+  dailyDelta: number
+  dailyBucket: string
+  interactionCount: number
+  interactionDays: number
+  lastInteractionAt: number
+  customNickname: string
+  impressionTags: string[]
+  updatedAt: number
+}
+
+export interface AiBotMoodDto {
+  scope: string
+  mood: "calm" | "lively" | "focused" | "playful" | "tired"
+  socialBattery: number
+  recentSpamScore: number
   updatedAt: number
 }
 
@@ -612,6 +711,20 @@ export interface AiStickerDto {
   usageCount: number
   lastUsedAt: number
   createdAt: number
+}
+
+export interface AiStickerCandidateDto {
+  scope: string
+  sha256: string
+  dhash: string
+  mimeType: string
+  width: number
+  height: number
+  seenCount: number
+  senders: string[]
+  status: "observing" | "promoted" | "rejected"
+  caption: string
+  updatedAt: number
 }
 
 export interface AiArtifactDto {
@@ -660,8 +773,55 @@ export interface AiTraceEventDto {
     inputTokens: number
     outputTokens: number
     cachedTokens?: number
+    reasoningTokens?: number
   }
   payloadJson?: string
+}
+
+export interface AiTelemetrySummaryDto {
+  windowTraces: number
+  llmCalls: number
+  toolCalls: number
+  totalInputTokens: number
+  totalOutputTokens: number
+  totalCachedTokens: number
+  totalReasoningTokens: number
+  cacheHitRate: number
+  avgLlmLatencyMs: number
+  byModel: Array<{
+    modelKey: string
+    calls: number
+    inputTokens: number
+    outputTokens: number
+    cachedTokens: number
+    avgLatencyMs: number
+  }>
+}
+
+export interface AiDryRunResultDto {
+  persona: AiPersonaDto
+  systemPrompt: string
+  stablePrefixHash: string
+  dynamicTurnContent: string
+  selectedTier: "auxiliary" | "chat" | "agent"
+  seriousOverride: boolean
+  recalledMemories: string[]
+  userProfile?: AiUserProfileDto
+  relationship: AiRelationshipDto
+  mood: AiBotMoodDto
+  llmExecuted: boolean
+  llmSkippedReason?: string
+  providerId?: string
+  model?: string
+  replyText?: string
+  thinkingText?: string
+  inlineStickers?: string[]
+  usage?: {
+    inputTokens: number
+    outputTokens: number
+    cachedTokens?: number
+    reasoningTokens?: number
+  }
 }
 
 export interface AiOverviewDto {
@@ -677,12 +837,15 @@ export interface AiOverviewDto {
   skillsCount: number
   knowledgeDocsCount: number
   activeMemoriesCount: number
+  userProfilesCount?: number
+  relationshipsCount?: number
   stickersCount: number
   artifactsCount: number
   pendingApprovalsCount: number
   pendingRemindersCount?: number
   enabledBuiltinsCount?: number
   routing: AiRoutingDto
+  telemetry?: AiTelemetrySummaryDto
 }
 
 export type WsClientFrame =

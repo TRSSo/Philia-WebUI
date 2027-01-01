@@ -10,9 +10,6 @@ import {
   Edit3,
   FileArchive,
   FileCode2,
-  ImagePlus,
-  Layers,
-  Pause,
   Play,
   Plus,
   RefreshCw,
@@ -24,27 +21,24 @@ import {
   XCircle,
 } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
-import type {
-  AiProviderProtocol,
-  AiTraceEventDto,
-  AiWebSearchProvider,
-  ProjectSummaryDto,
-} from "../shared/types.js"
-import { projectAiTraceStore, useProjectAiTraces } from "./ai-trace-buffer.js"
+import type { AiProviderProtocol, AiWebSearchProvider, ProjectSummaryDto } from "../shared/types.js"
+import { MemoryProfileStudio } from "./ai-studio/MemoryProfileStudio.js"
+import { PersonaStudioPanel } from "./ai-studio/PersonaStudioPanel.js"
+import { TelemetryTracesPanel } from "./ai-studio/TelemetryTracesPanel.js"
+import { TierRoutingEditor } from "./ai-studio/TierRoutingEditor.js"
 import { api } from "./api.js"
 import { Badge, Button, Card, Input, StateBadge, SwitchToggle } from "./ui.js"
-import { toProjectKey, useUiStore } from "./ui-store.js"
-import { realtimeWs } from "./ws.js"
+import { useUiStore } from "./ui-store.js"
 
 type AiSubTab = "providers" | "personas" | "capabilities" | "knowledge" | "artifacts" | "traces"
 
 const SUB_TABS: Array<{ id: AiSubTab; label: string; icon: typeof Cpu }> = [
   { id: "providers", label: "模型与路由", icon: Cpu },
-  { id: "personas", label: "人格与群策", icon: Sparkles },
+  { id: "personas", label: "人格工坊与群策", icon: Sparkles },
   { id: "capabilities", label: "能力与技能", icon: Wrench },
-  { id: "knowledge", label: "知识与表情", icon: BookOpen },
+  { id: "knowledge", label: "记忆·画像·好感", icon: BookOpen },
   { id: "artifacts", label: "产物与审批", icon: ShieldAlert },
-  { id: "traces", label: "实时链路", icon: Activity },
+  { id: "traces", label: "遥测与链路", icon: Activity },
 ]
 
 export function isAiCapableProject(p: ProjectSummaryDto): boolean {
@@ -112,7 +106,7 @@ export function AiWorkspace() {
           <h2 className="text-base font-semibold">尚未创建 Philia-App-AI 智能体实例</h2>
           <p className="text-xs text-zinc-500 max-w-md mx-auto">
             可在插件市场一键安装官方 Philia-App-AI
-            插件，或直接创建一个智能体应用实例以启用多模型网关、内置联网/提醒/生图工具、多模态面板捕获与隔离记忆。
+            插件，或直接创建一个智能体应用实例以启用多模型网关、结构化人格灵魂、内置联网/爬楼/提醒工具与隔离记忆画像。
           </p>
         </div>
         {isAdmin && (
@@ -170,6 +164,12 @@ export function AiWorkspace() {
               {overviewQuery.data.backgroundActive} 后台
             </Badge>
             <Badge tone="emerald">活跃记忆 {overviewQuery.data.activeMemoriesCount}</Badge>
+            {typeof overviewQuery.data.userProfilesCount === "number" && (
+              <Badge tone="neutral">画像 {overviewQuery.data.userProfilesCount}</Badge>
+            )}
+            {overviewQuery.data.telemetry && overviewQuery.data.telemetry.llmCalls > 0 && (
+              <Badge tone="emerald">KV 命中 {overviewQuery.data.telemetry.cacheHitRate}%</Badge>
+            )}
             {(overviewQuery.data.pendingRemindersCount ?? 0) > 0 && (
               <Badge tone="indigo">待提醒 {overviewQuery.data.pendingRemindersCount}</Badge>
             )}
@@ -187,7 +187,7 @@ export function AiWorkspace() {
           </div>
           <p className="text-xs text-zinc-500">
             AI 控制面通过 Philia Manager Socket v1
-            与运行中的实例实时通信，启动实例后即可在线管理模型、内置能力与记忆。
+            与运行中的实例实时通信，启动实例后即可在线管理模型路由、人格工坊、内置能力与记忆画像。
           </p>
           {isAdmin && (
             <Button
@@ -229,18 +229,18 @@ export function AiWorkspace() {
             <ProvidersAndRoutingPanel instance={selectedInstance} isAdmin={isAdmin} />
           )}
           {subTab === "personas" && (
-            <PersonasAndGroupsPanel instance={selectedInstance} isAdmin={isAdmin} />
+            <PersonaStudioPanel instance={selectedInstance} isAdmin={isAdmin} />
           )}
           {subTab === "capabilities" && (
             <CapabilitiesAndMcpPanel instance={selectedInstance} isAdmin={isAdmin} />
           )}
           {subTab === "knowledge" && (
-            <KnowledgeAndMemoryPanel instance={selectedInstance} isAdmin={isAdmin} />
+            <MemoryProfileStudio instance={selectedInstance} isAdmin={isAdmin} />
           )}
           {subTab === "artifacts" && (
             <ArtifactsAndApprovalsPanel instance={selectedInstance} isAdmin={isAdmin} />
           )}
-          {subTab === "traces" && <LiveTracesPanel instance={selectedInstance} />}
+          {subTab === "traces" && <TelemetryTracesPanel instance={selectedInstance} />}
         </>
       )}
     </div>
@@ -326,430 +326,191 @@ function ProvidersAndRoutingPanel({ instance, isAdmin }: { instance: string; isA
   const providers = providersQuery.data ?? []
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-      <div className="lg:col-span-2 space-y-3">
-        <Card className="p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold">已配置模型提供商 ({providers.length})</h3>
-          </div>
-          {providers.length === 0 ? (
-            <div className="text-xs text-zinc-500 py-4 text-center">
-              暂无模型提供商，请在右侧添加 OpenAI / Gemini / Anthropic 或兼容接口端点。
+    <div className="space-y-4">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div className="lg:col-span-2 space-y-3">
+          <Card className="p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold">已配置模型提供商 ({providers.length})</h3>
             </div>
-          ) : (
-            <div className="space-y-2">
-              {providers.map(p => (
-                <div
-                  key={p.id}
-                  className="rounded-lg border border-zinc-200 dark:border-zinc-800 p-3 flex flex-wrap items-center justify-between gap-2"
-                >
-                  <div className="space-y-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-medium">{p.name}</span>
-                      <Badge tone="indigo">{p.protocol}</Badge>
-                      <Badge tone={p.hasApiKey ? "emerald" : "neutral"}>
-                        {p.hasApiKey ? `密钥 ${p.apiKeyPreview}` : "无密钥"}
-                      </Badge>
-                      {p.cooldown && <Badge tone="amber">冷却中</Badge>}
+            {providers.length === 0 ? (
+              <div className="text-xs text-zinc-500 py-4 text-center">
+                暂无模型提供商，请在右侧添加 OpenAI / Gemini / Anthropic 或兼容接口端点。
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {providers.map(p => (
+                  <div
+                    key={p.id}
+                    className="rounded-lg border border-zinc-200 dark:border-zinc-800 p-3 flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-medium">{p.name}</span>
+                        <Badge tone="indigo">{p.protocol}</Badge>
+                        <Badge tone={p.hasApiKey ? "emerald" : "neutral"}>
+                          {p.hasApiKey ? `密钥 ${p.apiKeyPreview}` : "无密钥"}
+                        </Badge>
+                        {p.cooldown && <Badge tone="amber">冷却中</Badge>}
+                      </div>
+                      <div className="text-xs font-mono text-zinc-500 truncate">
+                        {p.baseUrl} · 默认模型: {p.defaultModel}
+                      </div>
                     </div>
-                    <div className="text-xs font-mono text-zinc-500 truncate">
-                      {p.baseUrl} · 默认模型: {p.defaultModel}
-                    </div>
+                    {isAdmin && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() =>
+                            setForm({
+                              id: p.id,
+                              name: p.name,
+                              protocol: p.protocol,
+                              baseUrl: p.baseUrl,
+                              apiKey: "",
+                              defaultModel: p.defaultModel,
+                              allowLocalhost: Boolean(p.allowLocalhost),
+                            })
+                          }
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                          编辑
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          loading={probeMut.isPending && probeMut.variables === p.id}
+                          onClick={() => probeMut.mutate(p.id)}
+                        >
+                          探测
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          loading={
+                            saveRoutingMut.isPending &&
+                            saveRoutingMut.variables?.defaultProviderId === p.id
+                          }
+                          onClick={() =>
+                            saveRoutingMut.mutate({
+                              defaultProviderId: p.id,
+                              defaultModel: p.defaultModel,
+                            })
+                          }
+                        >
+                          设为默认
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="danger"
+                          loading={deleteMut.isPending && deleteMut.variables === p.id}
+                          onClick={() => deleteMut.mutate(p.id)}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </Button>
+                      </div>
+                    )}
                   </div>
-                  {isAdmin && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        onClick={() =>
-                          setForm({
-                            id: p.id,
-                            name: p.name,
-                            protocol: p.protocol,
-                            baseUrl: p.baseUrl,
-                            apiKey: "",
-                            defaultModel: p.defaultModel,
-                            allowLocalhost: Boolean(p.allowLocalhost),
-                          })
-                        }
-                      >
-                        <Edit3 className="w-3.5 h-3.5" />
-                        编辑
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        loading={probeMut.isPending && probeMut.variables === p.id}
-                        onClick={() => probeMut.mutate(p.id)}
-                      >
-                        探测
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="secondary"
-                        loading={
-                          saveRoutingMut.isPending &&
-                          saveRoutingMut.variables?.defaultProviderId === p.id
-                        }
-                        onClick={() =>
-                          saveRoutingMut.mutate({
-                            defaultProviderId: p.id,
-                            defaultModel: p.defaultModel,
-                          })
-                        }
-                      >
-                        设为默认
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="danger"
-                        loading={deleteMut.isPending && deleteMut.variables === p.id}
-                        onClick={() => deleteMut.mutate(p.id)}
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </Button>
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </Card>
+                ))}
+              </div>
+            )}
+          </Card>
+        </div>
 
-        {routingQuery.data && (
-          <Card className="p-4 space-y-2">
-            <h3 className="text-sm font-semibold">当前网关路由与并发隔离配置</h3>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-              <div className="p-2.5 rounded-lg bg-zinc-100/80 dark:bg-zinc-800/60">
-                <div className="text-zinc-500">主提供商 ID</div>
-                <div className="font-mono font-semibold mt-0.5 truncate">
-                  {routingQuery.data.defaultProviderId}
-                </div>
+        {isAdmin && (
+          <Card className="p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold">
+                {form.id ? `编辑提供商 (${form.id})` : "新增提供商"}
+              </h3>
+              {form.id && (
+                <Button size="xs" variant="ghost" onClick={() => setForm(emptyForm)}>
+                  取消编辑
+                </Button>
+              )}
+            </div>
+            <div className="space-y-2 text-xs">
+              <div>
+                <label className="block text-zinc-500 mb-1">显示名称</label>
+                <Input
+                  value={form.name}
+                  onChange={e => setForm(f => ({ ...f, name: e.target.value }))}
+                  placeholder="例如 OpenAI 主节点"
+                />
               </div>
-              <div className="p-2.5 rounded-lg bg-zinc-100/80 dark:bg-zinc-800/60">
-                <div className="text-zinc-500">默认模型</div>
-                <div className="font-mono font-semibold mt-0.5 truncate">
-                  {routingQuery.data.defaultModel}
-                </div>
+              <div>
+                <label className="block text-zinc-500 mb-1">协议适配器</label>
+                <select
+                  value={form.protocol}
+                  onChange={e =>
+                    setForm(f => ({ ...f, protocol: e.target.value as AiProviderProtocol }))
+                  }
+                  className="h-9 w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 text-sm"
+                >
+                  <option value="openai">OpenAI Chat Completions</option>
+                  <option value="openai-responses">OpenAI Responses (推理加密态保持)</option>
+                  <option value="gemini">Google Gemini 原生协议</option>
+                  <option value="anthropic">Anthropic Messages 原生协议</option>
+                  <option value="openai-compat">OpenAI 兼容接口 (DeepSeek / vLLM)</option>
+                </select>
               </div>
-              <div className="p-2.5 rounded-lg bg-zinc-100/80 dark:bg-zinc-800/60">
-                <div className="text-zinc-500">交互/后台并发上限</div>
-                <div className="font-mono font-semibold mt-0.5">
-                  {routingQuery.data.maxInteractiveConcurrency} /{" "}
-                  {routingQuery.data.maxBackgroundConcurrency}
-                </div>
+              <div>
+                <label className="block text-zinc-500 mb-1">API Base URL</label>
+                <Input
+                  value={form.baseUrl}
+                  onChange={e => setForm(f => ({ ...f, baseUrl: e.target.value }))}
+                  placeholder="https://api.openai.com/v1"
+                />
               </div>
-              <div className="p-2.5 rounded-lg bg-zinc-100/80 dark:bg-zinc-800/60">
-                <div className="text-zinc-500">故障冷却窗口</div>
-                <div className="font-mono font-semibold mt-0.5">
-                  {Math.round(routingQuery.data.cooldownMs / 1000)}s
-                </div>
+              <div>
+                <label className="block text-zinc-500 mb-1">API Key (更新时留空保持原密钥)</label>
+                <Input
+                  type="password"
+                  value={form.apiKey}
+                  onChange={e => setForm(f => ({ ...f, apiKey: e.target.value }))}
+                  placeholder="sk-..."
+                />
               </div>
+              <div>
+                <label className="block text-zinc-500 mb-1">默认模型名</label>
+                <Input
+                  value={form.defaultModel}
+                  onChange={e => setForm(f => ({ ...f, defaultModel: e.target.value }))}
+                  placeholder="gpt-4.1-mini"
+                />
+              </div>
+              <div className="flex items-center justify-between pt-1">
+                <span>允许本机回环地址 (localhost)</span>
+                <SwitchToggle
+                  checked={form.allowLocalhost}
+                  onCheckedChange={v => setForm(f => ({ ...f, allowLocalhost: v }))}
+                />
+              </div>
+              <Button
+                variant="primary"
+                size="sm"
+                className="w-full mt-2"
+                disabled={!form.name.trim() || !form.baseUrl.trim() || !form.defaultModel.trim()}
+                loading={upsertMut.isPending}
+                onClick={() => upsertMut.mutate()}
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {form.id ? "更新提供商" : "保存提供商"}
+              </Button>
             </div>
           </Card>
         )}
       </div>
 
-      {isAdmin && (
-        <Card className="p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold">
-              {form.id ? `编辑提供商 (${form.id})` : "新增提供商"}
-            </h3>
-            {form.id && (
-              <Button size="xs" variant="ghost" onClick={() => setForm(emptyForm)}>
-                取消编辑
-              </Button>
-            )}
-          </div>
-          <div className="space-y-2 text-xs">
-            <div>
-              <label className="block text-zinc-500 mb-1">显示名称</label>
-              <Input
-                value={form.name}
-                onChange={e => setForm(f => ({ ...f, name: e.target.value }))}
-                placeholder="例如 OpenAI 主节点"
-              />
-            </div>
-            <div>
-              <label className="block text-zinc-500 mb-1">协议适配器</label>
-              <select
-                value={form.protocol}
-                onChange={e =>
-                  setForm(f => ({ ...f, protocol: e.target.value as AiProviderProtocol }))
-                }
-                className="h-9 w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 text-sm"
-              >
-                <option value="openai">OpenAI Chat Completions</option>
-                <option value="openai-responses">OpenAI Responses (推理加密态保持)</option>
-                <option value="gemini">Google Gemini 原生协议</option>
-                <option value="anthropic">Anthropic Messages 原生协议</option>
-                <option value="openai-compat">OpenAI 兼容接口 (DeepSeek / vLLM)</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-zinc-500 mb-1">API Base URL</label>
-              <Input
-                value={form.baseUrl}
-                onChange={e => setForm(f => ({ ...f, baseUrl: e.target.value }))}
-                placeholder="https://api.openai.com/v1"
-              />
-            </div>
-            <div>
-              <label className="block text-zinc-500 mb-1">API Key (更新时留空保持原密钥)</label>
-              <Input
-                type="password"
-                value={form.apiKey}
-                onChange={e => setForm(f => ({ ...f, apiKey: e.target.value }))}
-                placeholder="sk-..."
-              />
-            </div>
-            <div>
-              <label className="block text-zinc-500 mb-1">默认模型名</label>
-              <Input
-                value={form.defaultModel}
-                onChange={e => setForm(f => ({ ...f, defaultModel: e.target.value }))}
-                placeholder="gpt-4.1-mini"
-              />
-            </div>
-            <div className="flex items-center justify-between pt-1">
-              <span>允许本机回环地址 (localhost)</span>
-              <SwitchToggle
-                checked={form.allowLocalhost}
-                onCheckedChange={v => setForm(f => ({ ...f, allowLocalhost: v }))}
-              />
-            </div>
-            <Button
-              variant="primary"
-              size="sm"
-              className="w-full mt-2"
-              disabled={!form.name.trim() || !form.baseUrl.trim() || !form.defaultModel.trim()}
-              loading={upsertMut.isPending}
-              onClick={() => upsertMut.mutate()}
-            >
-              <Plus className="w-3.5 h-3.5" />
-              {form.id ? "更新提供商" : "保存提供商"}
-            </Button>
-          </div>
-        </Card>
+      {routingQuery.data && (
+        <TierRoutingEditor
+          instance={instance}
+          isAdmin={isAdmin}
+          providers={providers}
+          routing={routingQuery.data}
+        />
       )}
-    </div>
-  )
-}
-
-function PersonasAndGroupsPanel({ instance, isAdmin }: { instance: string; isAdmin: boolean }) {
-  const queryClient = useQueryClient()
-  const pushToast = useUiStore(s => s.pushToast)
-  const personasQuery = useQuery({
-    queryKey: ["ai-personas", instance],
-    queryFn: () => api.ai.listPersonas(instance),
-  })
-  const groupsQuery = useQuery({
-    queryKey: ["ai-groups", instance],
-    queryFn: () => api.ai.listGroupPolicies(instance),
-  })
-
-  const [pName, setPName] = useState("")
-  const [pPrompt, setPPrompt] = useState("")
-  const [pVoice, setPVoice] = useState(false)
-  const [gId, setGId] = useState("")
-  const [gAmbient, setGAmbient] = useState(false)
-
-  const savePersonaMut = useMutation({
-    mutationFn: () =>
-      api.ai.upsertPersona(instance, { name: pName, prompt: pPrompt, voiceEnabled: pVoice }),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["ai-personas", instance] })
-      setPName("")
-      setPPrompt("")
-      setPVoice(false)
-      pushToast({ tone: "success", title: "人格预设已保存" })
-    },
-    onError: (e: Error) => pushToast({ tone: "error", title: "保存人格失败", detail: e.message }),
-  })
-
-  const toggleVoiceMut = useMutation({
-    mutationFn: (p: {
-      id: string
-      name: string
-      prompt: string
-      temperature: number
-      voiceEnabled: boolean
-    }) => api.ai.upsertPersona(instance, p),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["ai-personas", instance] })
-      pushToast({ tone: "success", title: "人格语音回复开关已更新" })
-    },
-    onError: (e: Error) =>
-      pushToast({ tone: "error", title: "更新语音开关失败", detail: e.message }),
-  })
-
-  const deletePersonaMut = useMutation({
-    mutationFn: (id: string) => api.ai.deletePersona(instance, id),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["ai-personas", instance] })
-      pushToast({ tone: "info", title: "已移除自定义人格预设" })
-    },
-    onError: (e: Error) => pushToast({ tone: "error", title: "移除人格失败", detail: e.message }),
-  })
-
-  const saveGroupMut = useMutation({
-    mutationFn: () =>
-      api.ai.saveGroupPolicy(instance, gId.trim(), {
-        triggerMode: gAmbient ? "ambient" : "mention",
-        ambientEnabled: gAmbient,
-      }),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["ai-groups", instance] })
-      setGId("")
-      pushToast({ tone: "success", title: "群聊触发策略已保存" })
-    },
-    onError: (e: Error) =>
-      pushToast({ tone: "error", title: "保存分群策略失败", detail: e.message }),
-  })
-
-  const deleteGroupMut = useMutation({
-    mutationFn: (groupId: string) => api.ai.deleteGroupPolicy(instance, groupId),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["ai-groups", instance] })
-      pushToast({ tone: "info", title: "已移除分群策略" })
-    },
-    onError: (e: Error) =>
-      pushToast({ tone: "error", title: "移除分群策略失败", detail: e.message }),
-  })
-
-  return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-      <Card className="p-4 space-y-3">
-        <h3 className="text-sm font-semibold">人格与系统提示词预设</h3>
-        <div className="space-y-2">
-          {(personasQuery.data ?? []).map(p => (
-            <div
-              key={p.id}
-              className="rounded-lg border border-zinc-200 dark:border-zinc-800 p-3 space-y-1.5"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-sm font-medium">{p.name}</span>
-                  <Badge tone="neutral">温度 {p.temperature}</Badge>
-                  {p.voiceEnabled && <Badge tone="indigo">TTS 语音气泡</Badge>}
-                </div>
-                {isAdmin && (
-                  <div className="flex items-center gap-2 text-xs text-zinc-500">
-                    <span>语音</span>
-                    <SwitchToggle
-                      checked={Boolean(p.voiceEnabled)}
-                      disabled={toggleVoiceMut.isPending && toggleVoiceMut.variables?.id === p.id}
-                      onCheckedChange={v =>
-                        toggleVoiceMut.mutate({
-                          id: p.id,
-                          name: p.name,
-                          prompt: p.prompt,
-                          temperature: p.temperature,
-                          voiceEnabled: v,
-                        })
-                      }
-                    />
-                    {p.id !== "default" && (
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        loading={deletePersonaMut.isPending && deletePersonaMut.variables === p.id}
-                        onClick={() => deletePersonaMut.mutate(p.id)}
-                      >
-                        <Trash2 className="w-3.5 h-3.5 text-rose-500" />
-                      </Button>
-                    )}
-                  </div>
-                )}
-              </div>
-              <p className="text-xs text-zinc-500 line-clamp-2">{p.prompt}</p>
-            </div>
-          ))}
-        </div>
-        {isAdmin && (
-          <div className="space-y-2 pt-2 border-t border-zinc-200 dark:border-zinc-800 text-xs">
-            <Input
-              value={pName}
-              onChange={e => setPName(e.target.value)}
-              placeholder="新增人格名称"
-            />
-            <textarea
-              value={pPrompt}
-              onChange={e => setPPrompt(e.target.value)}
-              rows={3}
-              placeholder="输入稳定系统提示词（不含动态时间戳以保持 KV-Cache 前缀命中）"
-              className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-2.5 text-xs"
-            />
-            <div className="flex items-center justify-between">
-              <span>短句自动合成原生语音气泡 (需配置 TTS 路由)</span>
-              <SwitchToggle checked={pVoice} onCheckedChange={setPVoice} />
-            </div>
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={!pName.trim() || !pPrompt.trim()}
-              loading={savePersonaMut.isPending}
-              onClick={() => savePersonaMut.mutate()}
-            >
-              保存人格
-            </Button>
-          </div>
-        )}
-      </Card>
-
-      <Card className="p-4 space-y-3">
-        <h3 className="text-sm font-semibold">分群触发与旁听策略</h3>
-        <div className="space-y-2">
-          {(groupsQuery.data ?? []).length === 0 ? (
-            <div className="text-xs text-zinc-500 py-3">
-              当前未设置特殊分群覆盖策略（默认所有群仅在 @提及 时触发回复）。
-            </div>
-          ) : (
-            (groupsQuery.data ?? []).map(g => (
-              <div
-                key={g.groupId}
-                className="rounded-lg border border-zinc-200 dark:border-zinc-800 p-2.5 flex items-center justify-between text-xs"
-              >
-                <div>
-                  <span className="font-mono font-semibold">群 {g.groupId}</span>
-                  <span className="text-zinc-500 ml-2">
-                    模式: {g.ambientEnabled ? "@提及 + 智能旁听" : "仅 @提及"}
-                  </span>
-                </div>
-                {isAdmin && (
-                  <Button
-                    size="xs"
-                    variant="danger"
-                    loading={deleteGroupMut.isPending && deleteGroupMut.variables === g.groupId}
-                    onClick={() => deleteGroupMut.mutate(g.groupId)}
-                  >
-                    移除
-                  </Button>
-                )}
-              </div>
-            ))
-          )}
-        </div>
-        {isAdmin && (
-          <div className="space-y-2 pt-2 border-t border-zinc-200 dark:border-zinc-800 text-xs">
-            <Input value={gId} onChange={e => setGId(e.target.value)} placeholder="输入群号 ID" />
-            <div className="flex items-center justify-between">
-              <span>开启两阶段潜伏旁听意愿门控</span>
-              <SwitchToggle checked={gAmbient} onCheckedChange={setGAmbient} />
-            </div>
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={!gId.trim()}
-              loading={saveGroupMut.isPending}
-              onClick={() => saveGroupMut.mutate()}
-            >
-              保存分群策略
-            </Button>
-          </div>
-        )}
-      </Card>
     </div>
   )
 }
@@ -803,6 +564,7 @@ function CapabilitiesAndMcpPanel({ instance, isAdmin }: { instance: string; isAd
     scheduleReminder: true,
     sendSticker: true,
     generateImage: false,
+    groupRecap: true,
   })
   const [searchCfg, setSearchCfg] = useState({
     provider: "auto" as AiWebSearchProvider,
@@ -825,7 +587,15 @@ function CapabilitiesAndMcpPanel({ instance, isAdmin }: { instance: string; isAd
   useEffect(() => {
     if (!builtinsQuery.data) return
     const cfg = builtinsQuery.data
-    setBTools(cfg.tools)
+    setBTools({
+      webSearch: cfg.tools.webSearch,
+      webFetch: cfg.tools.webFetch,
+      timeAndCalc: cfg.tools.timeAndCalc,
+      scheduleReminder: cfg.tools.scheduleReminder,
+      sendSticker: cfg.tools.sendSticker,
+      generateImage: cfg.tools.generateImage,
+      groupRecap: cfg.tools.groupRecap !== false,
+    })
     setSearchCfg(prev => ({
       provider: cfg.webSearch.provider,
       endpointUrl: cfg.webSearch.endpointUrl ?? "",
@@ -1041,7 +811,8 @@ function CapabilitiesAndMcpPanel({ instance, isAdmin }: { instance: string; isAd
                 ["webSearch", "联网网页搜索"],
                 ["webFetch", "网页正文深读"],
                 ["timeAndCalc", "时区与安全算术"],
-                ["scheduleReminder", "持久化定时提醒"],
+                ["scheduleReminder", "持久化周期提醒"],
+                ["groupRecap", "群聊爬楼总结"],
                 ["sendSticker", "表情包自动投递"],
                 ["generateImage", "AI 图像生成"],
               ] as const
@@ -1587,342 +1358,6 @@ function CapabilitiesAndMcpPanel({ instance, isAdmin }: { instance: string; isAd
   )
 }
 
-function KnowledgeAndMemoryPanel({ instance, isAdmin }: { instance: string; isAdmin: boolean }) {
-  const queryClient = useQueryClient()
-  const pushToast = useUiStore(s => s.pushToast)
-  const [scopeFilter, setScopeFilter] = useState("")
-  const [debouncedScope, setDebouncedScope] = useState("")
-
-  useEffect(() => {
-    const t = setTimeout(() => setDebouncedScope(scopeFilter.trim()), 220)
-    return () => clearTimeout(t)
-  }, [scopeFilter])
-
-  const kbQuery = useQuery({
-    queryKey: ["ai-kb", instance],
-    queryFn: () => api.ai.listKnowledge(instance),
-  })
-  const memQuery = useQuery({
-    queryKey: ["ai-memory", instance, debouncedScope],
-    queryFn: () =>
-      api.ai.listMemory(instance, debouncedScope ? { scope: debouncedScope } : undefined),
-  })
-  const stickersQuery = useQuery({
-    queryKey: ["ai-stickers", instance],
-    queryFn: () => api.ai.listStickers(instance),
-  })
-
-  const [kbTitle, setKbTitle] = useState("")
-  const [kbContent, setKbContent] = useState("")
-  const [stkForm, setStkForm] = useState({
-    name: "",
-    tagsText: "",
-    description: "",
-    urlOrPath: "",
-  })
-
-  const addKbMut = useMutation({
-    mutationFn: () => api.ai.upsertKnowledge(instance, { title: kbTitle, content: kbContent }),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["ai-kb", instance] })
-      queryClient.invalidateQueries({ queryKey: ["ai-overview", instance] })
-      setKbTitle("")
-      setKbContent("")
-      pushToast({ tone: "success", title: "知识文档已入库并完成分词索引" })
-    },
-    onError: (e: Error) =>
-      pushToast({ tone: "error", title: "添加知识文档失败", detail: e.message }),
-  })
-
-  const deleteKbMut = useMutation({
-    mutationFn: (id: string) => api.ai.deleteKnowledge(instance, id),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["ai-kb", instance] })
-      queryClient.invalidateQueries({ queryKey: ["ai-overview", instance] })
-      pushToast({ tone: "info", title: "已移除知识文档" })
-    },
-    onError: (e: Error) =>
-      pushToast({ tone: "error", title: "移除知识文档失败", detail: e.message }),
-  })
-
-  const reindexMut = useMutation({
-    mutationFn: () => api.ai.reindexKnowledge(instance),
-    onSuccess: res =>
-      pushToast({ tone: "success", title: `已完成 ${res.indexed} 篇知识文档索引重建` }),
-    onError: (e: Error) => pushToast({ tone: "error", title: "重建索引失败", detail: e.message }),
-  })
-
-  const deleteMemMut = useMutation({
-    mutationFn: (id: string) => api.ai.deleteMemory(instance, id),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["ai-memory", instance] })
-      queryClient.invalidateQueries({ queryKey: ["ai-overview", instance] })
-      pushToast({ tone: "info", title: "已删除记忆条目" })
-    },
-    onError: (e: Error) => pushToast({ tone: "error", title: "删除记忆失败", detail: e.message }),
-  })
-
-  const addStickerMut = useMutation({
-    mutationFn: () =>
-      api.ai.upsertSticker(instance, {
-        name: stkForm.name.trim(),
-        tags: stkForm.tagsText
-          .split(/[,，\s]+/)
-          .map(s => s.trim())
-          .filter(Boolean),
-        description: stkForm.description.trim(),
-        urlOrPath: stkForm.urlOrPath.trim(),
-        status: "active",
-      }),
-    onSuccess: res => {
-      queryClient.invalidateQueries({ queryKey: ["ai-stickers", instance] })
-      queryClient.invalidateQueries({ queryKey: ["ai-overview", instance] })
-      setStkForm({ name: "", tagsText: "", description: "", urlOrPath: "" })
-      pushToast({
-        tone: "success",
-        title: res.deduplicated ? "已合并相同指纹表情包元数据" : "表情包已入库",
-      })
-    },
-    onError: (e: Error) => pushToast({ tone: "error", title: "入库表情包失败", detail: e.message }),
-  })
-
-  const deleteStickerMut = useMutation({
-    mutationFn: (id: string) => api.ai.deleteSticker(instance, id),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["ai-stickers", instance] })
-      queryClient.invalidateQueries({ queryKey: ["ai-overview", instance] })
-      pushToast({ tone: "info", title: "已移除表情包条目" })
-    },
-    onError: (e: Error) => pushToast({ tone: "error", title: "移除表情包失败", detail: e.message }),
-  })
-
-  return (
-    <div className="space-y-4">
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <Card className="p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold">混合检索知识库 (FTS5 + 向量 RRF)</h3>
-            {isAdmin && (
-              <Button
-                size="xs"
-                variant="outline"
-                loading={reindexMut.isPending}
-                onClick={() => reindexMut.mutate()}
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                重建索引
-              </Button>
-            )}
-          </div>
-          <div className="space-y-2 max-h-64 overflow-y-auto">
-            {(kbQuery.data ?? []).length === 0 ? (
-              <div className="text-xs text-zinc-500 py-4 text-center">暂无知识文档</div>
-            ) : (
-              (kbQuery.data ?? []).map(doc => (
-                <div
-                  key={doc.id}
-                  className="rounded-lg border border-zinc-200 dark:border-zinc-800 p-2.5 flex items-start justify-between gap-2 text-xs"
-                >
-                  <div className="min-w-0">
-                    <div className="font-medium truncate">{doc.title}</div>
-                    <div className="text-zinc-500 line-clamp-2">{doc.content}</div>
-                  </div>
-                  {isAdmin && (
-                    <Button
-                      size="xs"
-                      variant="danger"
-                      loading={deleteKbMut.isPending && deleteKbMut.variables === doc.id}
-                      onClick={() => deleteKbMut.mutate(doc.id)}
-                    >
-                      删除
-                    </Button>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
-          {isAdmin && (
-            <div className="space-y-2 pt-2 border-t border-zinc-200 dark:border-zinc-800">
-              <Input
-                value={kbTitle}
-                onChange={e => setKbTitle(e.target.value)}
-                placeholder="知识文档标题"
-              />
-              <textarea
-                value={kbContent}
-                onChange={e => setKbContent(e.target.value)}
-                rows={3}
-                placeholder="输入知识正文内容（自动执行中文分词与混合索引）"
-                className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-2.5 text-xs"
-              />
-              <Button
-                size="sm"
-                variant="primary"
-                disabled={!kbTitle.trim() || !kbContent.trim()}
-                loading={addKbMut.isPending}
-                onClick={() => addKbMut.mutate()}
-              >
-                添加知识文档
-              </Button>
-            </div>
-          )}
-        </Card>
-
-        <Card className="p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold">四级作用域隔离记忆审计</h3>
-            <Input
-              value={scopeFilter}
-              onChange={e => setScopeFilter(e.target.value)}
-              placeholder="按 scope 过滤 (如 group:123)"
-              className="max-w-48 h-8 text-xs"
-            />
-          </div>
-          <div className="space-y-2 max-h-96 overflow-y-auto">
-            {(memQuery.data ?? []).length === 0 ? (
-              <div className="text-xs text-zinc-500 py-4 text-center">暂无记忆条目</div>
-            ) : (
-              (memQuery.data ?? []).map(m => (
-                <div
-                  key={m.id}
-                  className="rounded-lg border border-zinc-200 dark:border-zinc-800 p-2.5 text-xs space-y-1"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge tone="indigo">{m.scope}</Badge>
-                      <Badge tone="neutral">{m.kind}</Badge>
-                      <Badge
-                        tone={
-                          m.status === "active"
-                            ? "emerald"
-                            : m.status === "quarantined"
-                              ? "rose"
-                              : "amber"
-                        }
-                      >
-                        {m.status} (证据 {m.evidenceCount})
-                      </Badge>
-                    </div>
-                    {isAdmin && (
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        loading={deleteMemMut.isPending && deleteMemMut.variables === m.id}
-                        onClick={() => deleteMemMut.mutate(m.id)}
-                      >
-                        <Trash2 className="w-3.5 h-3.5 text-rose-500" />
-                      </Button>
-                    )}
-                  </div>
-                  <div className="text-zinc-700 dark:text-zinc-300">{m.content}</div>
-                </div>
-              ))
-            )}
-          </div>
-        </Card>
-      </div>
-
-      {/* Sticker Vault Management */}
-      <Card className="p-4 space-y-3">
-        <div className="flex items-center gap-2">
-          <ImagePlus className="w-4 h-4 text-indigo-500" />
-          <h3 className="text-sm font-semibold">
-            表情包保险库与情绪语义索引 ({(stickersQuery.data ?? []).length})
-          </h3>
-        </div>
-        <p className="text-xs text-zinc-500">
-          支持基于 SHA-256 / 感知哈希去重的情绪标签检索，供内置{" "}
-          <code className="font-mono">send_sticker</code> 工具在对话中自动挑选投递。
-        </p>
-
-        {(stickersQuery.data ?? []).length === 0 ? (
-          <div className="text-xs text-zinc-500 py-2">暂无已登记表情包素材。</div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5 max-h-64 overflow-y-auto">
-            {(stickersQuery.data ?? []).map(stk => (
-              <div
-                key={stk.id}
-                className="rounded-lg border border-zinc-200 dark:border-zinc-800 p-2.5 flex items-start justify-between gap-2 text-xs"
-              >
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-semibold truncate">{stk.name || stk.id}</span>
-                    <Badge tone={stk.status === "active" ? "emerald" : "neutral"}>
-                      使用 {stk.usageCount} 次
-                    </Badge>
-                  </div>
-                  {stk.tags.length > 0 && (
-                    <div className="flex flex-wrap gap-1">
-                      {stk.tags.map(tag => (
-                        <Badge key={tag} tone="indigo">
-                          #{tag}
-                        </Badge>
-                      ))}
-                    </div>
-                  )}
-                  {stk.description && (
-                    <div className="text-zinc-500 line-clamp-1">{stk.description}</div>
-                  )}
-                </div>
-                {isAdmin && (
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    loading={deleteStickerMut.isPending && deleteStickerMut.variables === stk.id}
-                    onClick={() => deleteStickerMut.mutate(stk.id)}
-                  >
-                    <Trash2 className="w-3.5 h-3.5 text-rose-500" />
-                  </Button>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-
-        {isAdmin && (
-          <div className="space-y-2 pt-2 border-t border-zinc-200 dark:border-zinc-800 text-xs">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <Input
-                value={stkForm.name}
-                onChange={e => setStkForm(f => ({ ...f, name: e.target.value }))}
-                placeholder="表情名称 (如 点赞认可)"
-              />
-              <Input
-                value={stkForm.tagsText}
-                onChange={e => setStkForm(f => ({ ...f, tagsText: e.target.value }))}
-                placeholder="情绪标签 (逗号分隔，如 开心,点赞)"
-              />
-              <Input
-                value={stkForm.description}
-                onChange={e => setStkForm(f => ({ ...f, description: e.target.value }))}
-                placeholder="画面语义简述"
-              />
-            </div>
-            <div className="flex flex-wrap sm:flex-nowrap gap-2">
-              <Input
-                value={stkForm.urlOrPath}
-                onChange={e => setStkForm(f => ({ ...f, urlOrPath: e.target.value }))}
-                placeholder="图片 HTTPS URL 或受控本地素材路径..."
-              />
-              <Button
-                size="sm"
-                variant="secondary"
-                className="shrink-0"
-                disabled={!stkForm.name.trim() || !stkForm.urlOrPath.trim()}
-                loading={addStickerMut.isPending}
-                onClick={() => addStickerMut.mutate()}
-              >
-                <Plus className="w-3.5 h-3.5" />
-                添加表情包
-              </Button>
-            </div>
-          </div>
-        )}
-      </Card>
-    </div>
-  )
-}
-
 function ArtifactsAndApprovalsPanel({ instance, isAdmin }: { instance: string; isAdmin: boolean }) {
   const queryClient = useQueryClient()
   const pushToast = useUiStore(s => s.pushToast)
@@ -2104,7 +1539,7 @@ function ArtifactsAndApprovalsPanel({ instance, isAdmin }: { instance: string; i
         <div className="flex items-center gap-2">
           <Bell className="w-4 h-4 text-indigo-500" />
           <h3 className="text-sm font-semibold">
-            持久化定时提醒调度队列 ({(remindersQuery.data ?? []).length})
+            持久化定时与周期提醒调度队列 ({(remindersQuery.data ?? []).length})
           </h3>
         </div>
         {(remindersQuery.data ?? []).length === 0 ? (
@@ -2120,6 +1555,8 @@ function ArtifactsAndApprovalsPanel({ instance, isAdmin }: { instance: string; i
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-mono font-semibold">{rmd.id}</span>
                     <Badge tone="neutral">{rmd.scope}</Badge>
+                    {rmd.recurrence && <Badge tone="sky">{rmd.recurrence}</Badge>}
+                    {rmd.personaVoiced && <Badge tone="emerald">人格语气</Badge>}
                     <Badge
                       tone={
                         rmd.status === "pending"
@@ -2151,106 +1588,6 @@ function ArtifactsAndApprovalsPanel({ instance, isAdmin }: { instance: string; i
         )}
       </Card>
     </div>
-  )
-}
-
-function stageTone(
-  stage: AiTraceEventDto["stage"],
-): "indigo" | "sky" | "emerald" | "amber" | "rose" | "neutral" {
-  switch (stage) {
-    case "llm":
-      return "indigo"
-    case "tool":
-    case "delegate":
-      return "sky"
-    case "reply":
-      return "emerald"
-    case "artifact":
-      return "amber"
-    case "error":
-      return "rose"
-    default:
-      return "neutral"
-  }
-}
-
-function LiveTracesPanel({ instance }: { instance: string }) {
-  const projectKey = toProjectKey("app", instance)
-  const liveTraces = useProjectAiTraces(projectKey)
-  const [paused, setPaused] = useState(() => projectAiTraceStore.isPaused(projectKey))
-
-  const historyQuery = useQuery({
-    queryKey: ["ai-traces-init", instance],
-    queryFn: () => api.ai.listTraces(instance, 60),
-  })
-
-  useEffect(() => {
-    if (historyQuery.data?.length) {
-      projectAiTraceStore.seedInitial(projectKey, historyQuery.data)
-    }
-  }, [historyQuery.data, projectKey])
-
-  useEffect(() => {
-    return realtimeWs.subscribeAiTraces(projectKey)
-  }, [projectKey])
-
-  return (
-    <Card className="p-4 space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Layers className="w-4 h-4 text-indigo-500" />
-          <h3 className="text-sm font-semibold">实时推理与工具调用链路流 ({liveTraces.length})</h3>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <Button
-            size="xs"
-            variant="outline"
-            onClick={() => {
-              const next = !paused
-              projectAiTraceStore.setPaused(projectKey, next)
-              setPaused(next)
-            }}
-          >
-            {paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
-            {paused ? "继续滚动" : "暂停"}
-          </Button>
-          <Button size="xs" variant="ghost" onClick={() => projectAiTraceStore.clear(projectKey)}>
-            清空
-          </Button>
-        </div>
-      </div>
-
-      {liveTraces.length === 0 ? (
-        <div className="text-xs text-zinc-500 py-8 text-center">
-          正在监听 {projectKey} 的实时 AI 推理链路，触发对话或工具调用后将在此实时显示。
-        </div>
-      ) : (
-        <div className="space-y-1.5 max-h-[460px] overflow-y-auto font-mono text-xs">
-          {[...liveTraces].reverse().map(t => (
-            <div
-              key={t.id}
-              className="rounded-lg border border-zinc-200/80 dark:border-zinc-800 px-3 py-2 flex flex-wrap items-center justify-between gap-2"
-            >
-              <div className="flex flex-wrap items-center gap-2 min-w-0">
-                <span className="text-zinc-400">{new Date(t.ts).toLocaleTimeString()}</span>
-                <Badge tone={stageTone(t.stage)}>{t.stage}</Badge>
-                <span className="text-zinc-500">[{t.scene}]</span>
-                <span className="text-zinc-800 dark:text-zinc-200 break-all">{t.summary}</span>
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                {t.tokenUsage && (
-                  <Badge tone="neutral">
-                    in {t.tokenUsage.inputTokens} / out {t.tokenUsage.outputTokens}
-                    {t.tokenUsage.cachedTokens ? ` (cache ${t.tokenUsage.cachedTokens})` : ""}
-                  </Badge>
-                )}
-                {typeof t.durationMs === "number" && <Badge tone="sky">{t.durationMs}ms</Badge>}
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-    </Card>
   )
 }
 
