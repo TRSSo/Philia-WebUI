@@ -327,8 +327,8 @@ function startMockAiManagerSocket(socketFilePath) {
               recentSpamScore: 0,
               updatedAt: Date.now(),
             },
-            llmExecuted: false,
-            llmSkippedReason: "PREVIEW_ONLY",
+            llmExecuted: Boolean(msg.data?.executeLlm),
+            llmSkippedReason: msg.data?.executeLlm ? undefined : "PREVIEW_ONLY",
           }
         } else if (msg.name === "ai.listMemory") {
           const all = [...memories.values()].filter(m => {
@@ -722,6 +722,25 @@ test("Philia-WebUI AI Studio RPC proxy, tier routing, persona templates/dry-run,
     assert.equal(dryJson.result.selectedTier, "agent")
     assert.equal(dryJson.result.llmExecuted, false)
 
+    // dry-run 省略 executeLlm 时默认保持零成本预览 (false)
+    const defaultDryRun = await fetch(`${srv.url}/api/v1/ai/ai-main/dry-run`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ scene: "private", userId: "u_101", userText: "默认仅预览前缀" }),
+    })
+    assert.equal((await defaultDryRun.json()).result.llmExecuted, false)
+
+    // POST /stickers 对 http(s) URL 强制执行 SSRF 内网/元数据拦截
+    const ssrfSticker = await fetch(`${srv.url}/api/v1/ai/ai-main/stickers`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        name: "bad",
+        urlOrPath: "http://169.254.169.254/latest/meta-data/sticker.png",
+      }),
+    })
+    assert.equal(ssrfSticker.status, 400)
+
     // 记忆槽位写入与 staged 黑话一键激活
     const promoteMemRes = await fetch(`${srv.url}/api/v1/ai/ai-main/memory/mem_slang_01/status`, {
       method: "POST",
@@ -786,11 +805,18 @@ test("Philia-WebUI AI Studio RPC proxy, tier routing, persona templates/dry-run,
     const telemetryJson = await telemetryRes.json()
     assert.equal(telemetryJson.telemetry.cacheHitRate, 80)
 
-    // 4. Viewer 只读访客权限校验：允许读取 overview，禁止修改配置，禁止下载落盘原始产物内容
+    // 4. Viewer 只读访客权限校验：允许读取 overview，禁止读取个人记忆/画像/好感隐私档案，禁止修改配置，禁止下载落盘原始产物内容
     const viewerOv = await fetch(`${srv.url}/api/v1/ai/ai-main/overview`, {
       headers: viewerHeaders,
     })
     assert.equal(viewerOv.status, 200)
+
+    for (const secretEndpoint of ["memory", "profiles", "relationships"]) {
+      const secretRes = await fetch(`${srv.url}/api/v1/ai/ai-main/${secretEndpoint}`, {
+        headers: viewerHeaders,
+      })
+      assert.equal(secretRes.status, 403, `viewer must receive 403 on /${secretEndpoint}`)
+    }
 
     const viewerMut = await fetch(`${srv.url}/api/v1/ai/ai-main/providers`, {
       method: "POST",

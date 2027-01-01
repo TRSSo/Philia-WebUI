@@ -226,21 +226,43 @@ export function AiWorkspace() {
           </div>
 
           {subTab === "providers" && (
-            <ProvidersAndRoutingPanel instance={selectedInstance} isAdmin={isAdmin} />
+            <ProvidersAndRoutingPanel
+              key={selectedInstance}
+              instance={selectedInstance}
+              isAdmin={isAdmin}
+            />
           )}
           {subTab === "personas" && (
-            <PersonaStudioPanel instance={selectedInstance} isAdmin={isAdmin} />
+            <PersonaStudioPanel
+              key={selectedInstance}
+              instance={selectedInstance}
+              isAdmin={isAdmin}
+            />
           )}
           {subTab === "capabilities" && (
-            <CapabilitiesAndMcpPanel instance={selectedInstance} isAdmin={isAdmin} />
+            <CapabilitiesAndMcpPanel
+              key={selectedInstance}
+              instance={selectedInstance}
+              isAdmin={isAdmin}
+            />
           )}
           {subTab === "knowledge" && (
-            <MemoryProfileStudio instance={selectedInstance} isAdmin={isAdmin} />
+            <MemoryProfileStudio
+              key={selectedInstance}
+              instance={selectedInstance}
+              isAdmin={isAdmin}
+            />
           )}
           {subTab === "artifacts" && (
-            <ArtifactsAndApprovalsPanel instance={selectedInstance} isAdmin={isAdmin} />
+            <ArtifactsAndApprovalsPanel
+              key={selectedInstance}
+              instance={selectedInstance}
+              isAdmin={isAdmin}
+            />
           )}
-          {subTab === "traces" && <TelemetryTracesPanel instance={selectedInstance} />}
+          {subTab === "traces" && (
+            <TelemetryTracesPanel key={selectedInstance} instance={selectedInstance} />
+          )}
         </>
       )}
     </div>

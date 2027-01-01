@@ -274,7 +274,9 @@ function parseWsOrHttpEndpoint(
       : u.protocol === "wss:" || u.protocol === "https:"
         ? 443
         : 80
-    const cleanPath = u.pathname.replace(/\/+$/, "")
+    let pathEnd = u.pathname.length
+    while (pathEnd > 0 && u.pathname.charCodeAt(pathEnd - 1) === 47) pathEnd--
+    const cleanPath = u.pathname.slice(0, pathEnd)
     const canonical = `${scheme}://${host}:${port}${cleanPath}`
     const tokens = [canonical]
     if (!cleanPath && host === "127.0.0.1") {
@@ -438,7 +440,9 @@ export class WorkspaceCoordinator {
       try {
         await assertSafeOutboundUrl(targetUrl, ["http:", "https:"], { resolveDns: true })
         if (isBark) {
-          const cleanBase = targetUrl.replace(/\/+$/, "")
+          let baseEnd = targetUrl.length
+          while (baseEnd > 0 && targetUrl.charCodeAt(baseEnd - 1) === 47) baseEnd--
+          const cleanBase = targetUrl.slice(0, baseEnd)
           const barkUrl = `${cleanBase}/${encodeURIComponent(payload.title)}/${encodeURIComponent(payload.body)}`
           await fetch(barkUrl, { method: "GET", redirect: "manual", signal: controller.signal })
         } else {

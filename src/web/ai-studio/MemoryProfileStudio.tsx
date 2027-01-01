@@ -21,7 +21,9 @@ type StudioSubSection = "memories" | "profiles" | "relationships" | "knowledge_s
 export function MemoryProfileStudio({ instance, isAdmin }: { instance: string; isAdmin: boolean }) {
   const queryClient = useQueryClient()
   const pushToast = useUiStore(s => s.pushToast)
-  const [section, setSection] = useState<StudioSubSection>("memories")
+  const [section, setSection] = useState<StudioSubSection>(
+    isAdmin ? "memories" : "knowledge_stickers",
+  )
 
   const [scopeFilter, setScopeFilter] = useState("")
   const [statusFilter, setStatusFilter] = useState("")
@@ -39,16 +41,17 @@ export function MemoryProfileStudio({ instance, isAdmin }: { instance: string; i
         ...(debouncedScope ? { scope: debouncedScope } : {}),
         ...(statusFilter ? { status: statusFilter } : {}),
       }),
+    enabled: isAdmin && section === "memories",
   })
   const profilesQuery = useQuery({
     queryKey: ["ai-profiles", instance, debouncedScope],
     queryFn: () => api.ai.listUserProfiles(instance, debouncedScope || undefined),
-    enabled: section === "profiles",
+    enabled: isAdmin && section === "profiles",
   })
   const relsQuery = useQuery({
     queryKey: ["ai-relationships", instance, debouncedScope],
     queryFn: () => api.ai.listRelationships(instance, debouncedScope || undefined),
-    enabled: section === "relationships",
+    enabled: isAdmin && section === "relationships",
   })
   const moodQuery = useQuery({
     queryKey: ["ai-mood", instance, debouncedScope],
@@ -300,7 +303,18 @@ export function MemoryProfileStudio({ instance, isAdmin }: { instance: string; i
         )}
       </div>
 
-      {section === "memories" && (
+      {!isAdmin && section !== "knowledge_stickers" && (
+        <Card className="p-6 text-center text-xs text-zinc-500 space-y-1">
+          <div className="font-medium text-zinc-700 dark:text-zinc-300">
+            隐私数据受管理员权限保护
+          </div>
+          <p>
+            为保护群成员与私聊用户隐私，个人记忆、用户画像与好感度关系档案仅向管理员开放；只读访客可切换至「知识库与表情保险库」查看公共内容。
+          </p>
+        </Card>
+      )}
+
+      {isAdmin && section === "memories" && (
         <Card className="p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold">
@@ -440,7 +454,7 @@ export function MemoryProfileStudio({ instance, isAdmin }: { instance: string; i
         </Card>
       )}
 
-      {section === "profiles" && (
+      {isAdmin && section === "profiles" && (
         <Card className="p-4 space-y-3">
           <div className="flex items-center gap-2">
             <UserCircle2 className="w-4 h-4 text-indigo-500" />
@@ -530,7 +544,7 @@ export function MemoryProfileStudio({ instance, isAdmin }: { instance: string; i
         </Card>
       )}
 
-      {section === "relationships" && (
+      {isAdmin && section === "relationships" && (
         <div className="space-y-4">
           {moodQuery.data && (
             <Card className="p-4 flex flex-wrap items-center justify-between gap-3">

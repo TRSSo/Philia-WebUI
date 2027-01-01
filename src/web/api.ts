@@ -918,11 +918,19 @@ export const api = {
         { method: "DELETE" },
       ),
 
-    listUserProfiles: async (instance: string, scope?: string) => {
-      const qs = scope ? `?scope=${encodeURIComponent(scope)}` : ""
+    listUserProfiles: async (
+      instance: string,
+      optsOrScope?: string | { scope?: string; userId?: string; limit?: number },
+    ) => {
+      const opts = typeof optsOrScope === "string" ? { scope: optsOrScope } : optsOrScope
+      const params = new URLSearchParams()
+      if (opts?.scope) params.set("scope", opts.scope)
+      if (opts?.userId) params.set("userId", opts.userId)
+      if (typeof opts?.limit === "number") params.set("limit", String(opts.limit))
+      const qs = params.toString()
       return (
         await requestJson<{ ok: true; profiles: AiUserProfileDto[] }>(
-          `${aiBase(instance)}/profiles${qs}`,
+          `${aiBase(instance)}/profiles${qs ? `?${qs}` : ""}`,
         )
       ).profiles
     },
@@ -952,11 +960,18 @@ export const api = {
         { method: "DELETE" },
       ),
 
-    listRelationships: async (instance: string, scope?: string) => {
-      const qs = scope ? `?scope=${encodeURIComponent(scope)}` : ""
+    listRelationships: async (
+      instance: string,
+      optsOrScope?: string | { scope?: string; limit?: number },
+    ) => {
+      const opts = typeof optsOrScope === "string" ? { scope: optsOrScope } : optsOrScope
+      const params = new URLSearchParams()
+      if (opts?.scope) params.set("scope", opts.scope)
+      if (typeof opts?.limit === "number") params.set("limit", String(opts.limit))
+      const qs = params.toString()
       return (
         await requestJson<{ ok: true; relationships: AiRelationshipDto[] }>(
-          `${aiBase(instance)}/relationships${qs}`,
+          `${aiBase(instance)}/relationships${qs ? `?${qs}` : ""}`,
         )
       ).relationships
     },
@@ -989,15 +1004,30 @@ export const api = {
         )
       ).mood,
 
-    listStickers: async (instance: string) =>
-      (await requestJson<{ ok: true; stickers: AiStickerDto[] }>(`${aiBase(instance)}/stickers`))
-        .stickers,
+    listStickers: async (instance: string, opts?: { scope?: string; status?: string }) => {
+      const params = new URLSearchParams()
+      if (opts?.scope) params.set("scope", opts.scope)
+      if (opts?.status) params.set("status", opts.status)
+      const qs = params.toString()
+      return (
+        await requestJson<{ ok: true; stickers: AiStickerDto[] }>(
+          `${aiBase(instance)}/stickers${qs ? `?${qs}` : ""}`,
+        )
+      ).stickers
+    },
 
-    listStickerCandidates: async (instance: string, scope?: string) => {
-      const qs = scope ? `?scope=${encodeURIComponent(scope)}` : ""
+    listStickerCandidates: async (
+      instance: string,
+      optsOrScope?: string | { scope?: string; status?: string },
+    ) => {
+      const opts = typeof optsOrScope === "string" ? { scope: optsOrScope } : optsOrScope
+      const params = new URLSearchParams()
+      if (opts?.scope) params.set("scope", opts.scope)
+      if (opts?.status) params.set("status", opts.status)
+      const qs = params.toString()
       return (
         await requestJson<{ ok: true; candidates: AiStickerCandidateDto[] }>(
-          `${aiBase(instance)}/stickers/candidates${qs}`,
+          `${aiBase(instance)}/stickers/candidates${qs ? `?${qs}` : ""}`,
         )
       ).candidates
     },

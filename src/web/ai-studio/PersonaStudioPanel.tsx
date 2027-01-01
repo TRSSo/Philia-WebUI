@@ -53,6 +53,7 @@ export function PersonaStudioPanel({ instance, isAdmin }: { instance: string; is
     exampleAssistant: "",
   }
   const [pForm, setPForm] = useState(emptyPersonaForm)
+  const [editingBase, setEditingBase] = useState<AiPersonaDto | null>(null)
 
   const emptyGroupForm = {
     groupId: "",
@@ -78,6 +79,7 @@ export function PersonaStudioPanel({ instance, isAdmin }: { instance: string; is
   const [dryResult, setDryResult] = useState<AiDryRunResultDto | null>(null)
 
   const loadPersonaIntoForm = (p: AiPersonaDto) => {
+    setEditingBase(p)
     const firstEx = p.examples?.[0]
     setPForm({
       id: p.id,
@@ -114,8 +116,24 @@ export function PersonaStudioPanel({ instance, isAdmin }: { instance: string; is
   })
 
   const savePersonaMut = useMutation({
-    mutationFn: () =>
-      api.ai.upsertPersona(instance, {
+    mutationFn: () => {
+      const base = editingBase && editingBase.id === pForm.id ? editingBase : null
+      const restExamples = base?.examples?.slice(1) ?? []
+      const hasFirstExample = Boolean(pForm.exampleUser.trim() && pForm.exampleAssistant.trim())
+      const mergedExamples = hasFirstExample
+        ? [
+            {
+              ...(base?.examples?.[0]?.scene ? { scene: base.examples[0].scene } : {}),
+              user: pForm.exampleUser.trim(),
+              assistant: pForm.exampleAssistant.trim(),
+            },
+            ...restExamples,
+          ]
+        : restExamples.length > 0
+          ? restExamples
+          : undefined
+
+      return api.ai.upsertPersona(instance, {
         ...(pForm.id ? { id: pForm.id } : {}),
         name: pForm.name.trim(),
         tagline: pForm.tagline.trim(),
@@ -125,24 +143,26 @@ export function PersonaStudioPanel({ instance, isAdmin }: { instance: string; is
         aliases: splitTags(pForm.aliasesText),
         interestTags: splitTags(pForm.interestsText),
         identity: {
-          ...(pForm.roleTitle.trim() ? { roleTitle: pForm.roleTitle.trim() } : {}),
+          ...base?.identity,
+          roleTitle: pForm.roleTitle.trim() || undefined,
         },
         voice: {
-          ...(pForm.tone.trim() ? { tone: pForm.tone.trim() } : {}),
-          ...(pForm.bannedText.trim() ? { bannedCliches: splitTags(pForm.bannedText) } : {}),
+          ...base?.voice,
+          tone: pForm.tone.trim() || undefined,
+          bannedCliches: pForm.bannedText.trim() ? splitTags(pForm.bannedText) : undefined,
         },
         register: {
-          ...(pForm.groupStyle.trim() ? { groupStyle: pForm.groupStyle.trim() } : {}),
-          ...(pForm.privateStyle.trim() ? { privateStyle: pForm.privateStyle.trim() } : {}),
+          ...base?.register,
+          groupStyle: pForm.groupStyle.trim() || undefined,
+          privateStyle: pForm.privateStyle.trim() || undefined,
         },
-        examples:
-          pForm.exampleUser.trim() && pForm.exampleAssistant.trim()
-            ? [{ user: pForm.exampleUser.trim(), assistant: pForm.exampleAssistant.trim() }]
-            : undefined,
-      }),
+        examples: mergedExamples,
+      })
+    },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["ai-personas", instance] })
       queryClient.invalidateQueries({ queryKey: ["ai-overview", instance] })
+      setEditingBase(null)
       setPForm(emptyPersonaForm)
       pushToast({ tone: "success", title: "结构化人格灵魂已编译并保存" })
     },
@@ -259,7 +279,14 @@ export function PersonaStudioPanel({ instance, isAdmin }: { instance: string; is
               <h3 className="text-sm font-semibold">结构化人格工坊 ({personas.length})</h3>
             </div>
             {pForm.id && (
-              <Button size="xs" variant="ghost" onClick={() => setPForm(emptyPersonaForm)}>
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => {
+                  setEditingBase(null)
+                  setPForm(emptyPersonaForm)
+                }}
+              >
                 取消编辑
               </Button>
             )}
@@ -590,12 +617,17 @@ export function PersonaStudioPanel({ instance, isAdmin }: { instance: string; is
                   />
                 </div>
                 <div className="flex items-center justify-between">
-                  <span>群黑话核验挖掘与戳一戳</span>
+                  <span>群高频黑话核验挖掘</span>
                   <SwitchToggle
-                    checked={gForm.slangMiningEnabled && gForm.pokeEnabled}
-                    onCheckedChange={v =>
-                      setGForm(f => ({ ...f, slangMiningEnabled: v, pokeEnabled: v }))
-                    }
+                    checked={gForm.slangMiningEnabled}
+                    onCheckedChange={v => setGForm(f => ({ ...f, slangMiningEnabled: v }))}
+                  />
+                </div>
+                <div className="flex items-center justify-between">
+                  <span>允许戳一戳互动回戳</span>
+                  <SwitchToggle
+                    checked={gForm.pokeEnabled}
+                    onCheckedChange={v => setGForm(f => ({ ...f, pokeEnabled: v }))}
                   />
                 </div>
               </div>

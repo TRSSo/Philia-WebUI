@@ -37,7 +37,8 @@ export function TelemetryTracesPanel({ instance }: { instance: string }) {
   const telemetryQuery = useQuery({
     queryKey: ["ai-telemetry", instance],
     queryFn: () => api.ai.getTelemetrySummary(instance, 500),
-    refetchInterval: 6000,
+    retry: false,
+    refetchInterval: q => (q.state.error ? false : 6000),
   })
 
   const historyQuery = useQuery({
@@ -59,6 +60,12 @@ export function TelemetryTracesPanel({ instance }: { instance: string }) {
 
   return (
     <div className="space-y-4">
+      {telemetryQuery.isError && (
+        <Card className="p-3 text-xs text-amber-600 dark:text-amber-400">
+          当前运行中的 Philia-App-AI 实例暂未暴露 KV-Cache
+          遥测汇总接口，升级插件后即可查看命中率与延迟分布。
+        </Card>
+      )}
       {tm && (
         <Card className="p-4 space-y-3">
           <div className="flex items-center gap-2">

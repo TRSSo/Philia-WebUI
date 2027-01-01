@@ -430,7 +430,9 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
       c.req.path === "/api/v1/workspace/backup" ||
       c.req.path === "/api/v1/audit" ||
       c.req.path === "/api/v1/settings" ||
-      /^\/api\/v1\/ai\/[^/]+\/artifacts\/[^/]+\/content$/.test(c.req.path)
+      /^\/api\/v1\/ai\/[^/]+\/(?:artifacts\/[^/]+\/content|memory|profiles|relationships)$/.test(
+        c.req.path,
+      )
     if ((isMutating || isSecretRead) && role !== "admin") {
       return c.json({ ok: false, error: "Forbidden: 只读访客 (viewer) 无权执行该操作" }, 403)
     }
@@ -963,7 +965,10 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
 
   app.post("/api/v1/ai/:instance/dry-run", async c => {
     const body = await c.req.json<Record<string, unknown>>()
-    const result = await coordinator.callAiRpc(c.req.param("instance"), "ai.dryRunChat", body)
+    const result = await coordinator.callAiRpc(c.req.param("instance"), "ai.dryRunChat", {
+      ...body,
+      executeLlm: Boolean(body?.executeLlm),
+    })
     return c.json({ ok: true, result })
   })
 
@@ -1196,6 +1201,10 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
 
   app.post("/api/v1/ai/:instance/stickers", async c => {
     const body = await c.req.json<Record<string, unknown>>()
+    const rawSource = typeof body?.urlOrPath === "string" ? body.urlOrPath.trim() : ""
+    if (rawSource && !rawSource.startsWith("base64://") && !rawSource.startsWith("data:")) {
+      await assertSafeOutboundUrl(rawSource, ["http:", "https:"], { resolveDns: true })
+    }
     const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.upsertSticker", body)
     return c.json({ ok: true, ...res })
   })
