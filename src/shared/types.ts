@@ -873,3 +873,4 @@ export type WsServerFrame =
   | { type: "notices_updated"; notices: NoticeDto[] }
   | { type: "tty_updated"; tty: TtyStateDto }
   | { type: "pong"; ts: number }
+  | { type: "error"; message: string }

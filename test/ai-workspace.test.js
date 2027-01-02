@@ -660,7 +660,7 @@ test("Philia-WebUI AI Studio RPC proxy, tier routing, persona templates/dry-run,
     assert.equal(applyPresetJson.targetId, "dlg_yunzai_panel")
 
     const remindersRes = await fetch(`${srv.url}/api/v1/ai/ai-main/reminders`, {
-      headers: viewerHeaders,
+      headers: adminHeaders,
     })
     const remindersJson = await remindersRes.json()
     assert.equal(remindersJson.reminders.length, 1)
@@ -674,7 +674,7 @@ test("Philia-WebUI AI Studio RPC proxy, tier routing, persona templates/dry-run,
 
     // 3c. AI Studio 新增端点：人格模板库、零副作用沙盒试聊 (Dry-Run)、记忆晋升、用户画像、好感度关系与遥测摘要
     const tplRes = await fetch(`${srv.url}/api/v1/ai/ai-main/personas/templates`, {
-      headers: viewerHeaders,
+      headers: adminHeaders,
     })
     const tplJson = await tplRes.json()
     assert.equal(tplJson.ok, true)
@@ -790,28 +790,39 @@ test("Philia-WebUI AI Studio RPC proxy, tier routing, persona templates/dry-run,
     assert.equal(relJson.relationship.customNickname, "老搭档")
 
     const moodRes = await fetch(`${srv.url}/api/v1/ai/ai-main/mood?scope=group:9001`, {
-      headers: viewerHeaders,
+      headers: adminHeaders,
     })
     assert.equal((await moodRes.json()).mood.socialBattery, 92)
 
     const stkCandsRes = await fetch(`${srv.url}/api/v1/ai/ai-main/stickers/candidates`, {
-      headers: viewerHeaders,
+      headers: adminHeaders,
     })
     assert.equal((await stkCandsRes.json()).candidates.length, 1)
 
     const telemetryRes = await fetch(`${srv.url}/api/v1/ai/ai-main/telemetry?limit=200`, {
-      headers: viewerHeaders,
+      headers: adminHeaders,
     })
     const telemetryJson = await telemetryRes.json()
     assert.equal(telemetryJson.telemetry.cacheHitRate, 80)
 
-    // 4. Viewer 只读访客权限校验：允许读取 overview，禁止读取个人记忆/画像/好感隐私档案，禁止修改配置，禁止下载落盘原始产物内容
-    const viewerOv = await fetch(`${srv.url}/api/v1/ai/ai-main/overview`, {
-      headers: viewerHeaders,
-    })
-    assert.equal(viewerOv.status, 200)
-
-    for (const secretEndpoint of ["memory", "profiles", "relationships"]) {
+    // 4. Viewer 只读访客权限校验：严禁访问任何 /api/v1/ai/:instance/* 子路由，禁止修改配置，禁止下载落盘原始产物内容
+    for (const secretEndpoint of [
+      "overview",
+      "traces",
+      "telemetry",
+      "reminders",
+      "personas",
+      "personas/templates",
+      "personas/bindings",
+      "stickers",
+      "stickers/candidates",
+      "mood",
+      "artifacts",
+      "approvals",
+      "memory",
+      "profiles",
+      "relationships",
+    ]) {
       const secretRes = await fetch(`${srv.url}/api/v1/ai/ai-main/${secretEndpoint}`, {
         headers: viewerHeaders,
       })

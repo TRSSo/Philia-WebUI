@@ -12,11 +12,19 @@ import type {
   ProjectKind,
   TtyModeConfig,
   TtySimulateEventInput,
+  TtyStateDto,
   WorkspaceBackupBundleDto,
   WsClientFrame,
   WsServerFrame,
 } from "../shared/types.js"
-import { AuthController, assertSafeOutboundUrl, HttpError } from "./auth.js"
+import {
+  AuthController,
+  assertSafeOutboundUrl,
+  createSafeOutboundLookup,
+  HttpError,
+  type OutboundLookupFn,
+  safeOutboundFetch,
+} from "./auth.js"
 import { WorkspaceCoordinator } from "./coordinator.js"
 import { generatePwaIconPng, SERVICE_WORKER_JS } from "./pwa-assets.js"
 import { resolveConfinedPath } from "./yaml-store.js"
@@ -37,6 +45,8 @@ export interface StartWebUiOptions {
   pluginRegistryUrl?: string
   sessionTtlHours?: number
   restartBaseDelayMs?: number
+  allowPrivateOutbound?: boolean
+  outboundLookupFn?: OutboundLookupFn
 }
 
 export interface BrowserCommand {
@@ -159,6 +169,78 @@ function parseKindParam(raw: string): ProjectKind {
   return lower
 }
 
+export function isViewerAllowedRequest(method: string, rawPath: string): boolean {
+  const m = method.toUpperCase()
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(rawPath)
+  } catch {
+    return false
+  }
+  if (!decoded || decoded.includes("\0") || decoded.includes("\\")) return false
+  const segments = decoded.split("/")
+  if (segments.some(seg => seg === "..")) return false
+
+  let normalized = decoded.replace(/\/+/g, "/")
+  if (normalized.length > 1 && normalized.endsWith("/")) {
+    normalized = normalized.slice(0, -1)
+  }
+
+  // Auth session lifecycle endpoints
+  if (
+    m === "POST" &&
+    (normalized === "/api/v1/auth/login" || normalized === "/api/v1/auth/logout")
+  ) {
+    return true
+  }
+  if (
+    (m === "GET" || m === "HEAD") &&
+    (normalized === "/api/v1/auth/session" || normalized === "/api/v1/auth/status")
+  ) {
+    return true
+  }
+
+  // All non-auth viewer endpoints are strictly read-only GET/HEAD
+  if (m !== "GET" && m !== "HEAD") return false
+
+  // Explicit read-only cluster status / topology / aggregate health allowlist
+  if (
+    normalized === "/api/v1/health" ||
+    normalized === "/api/v1/meta" ||
+    normalized === "/api/v1/overview" ||
+    normalized === "/api/v1/workspace/overview" ||
+    normalized === "/api/v1/topology" ||
+    normalized === "/api/v1/projects" ||
+    normalized === "/api/v1/plugins" ||
+    normalized === "/api/v1/ai/instances"
+  ) {
+    return true
+  }
+
+  // Project summary, status, metrics, metrics/history, connections ONLY
+  if (
+    /^\/api\/v1\/projects\/(?:impl|app)\/[^/]+(?:\/(?:status|metrics|metrics\/history|connections))?$/.test(
+      normalized,
+    )
+  ) {
+    return true
+  }
+
+  return false
+}
+
+function createEmptyTtyState(): TtyStateDto {
+  return {
+    running: false,
+    connectionStatus: "stopped",
+    listenPath: "",
+    connectedClients: 0,
+    botSelf: { id: "", name: "" },
+    messages: [],
+    pendingRequests: [],
+  }
+}
+
 export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<WebUiServerHandle> {
   const pkgRoot = Path.resolve(Path.dirname(fileURLToPath(import.meta.url)), "../..")
   const workspaceRoot = Path.resolve(opts.workspaceRoot ?? process.cwd())
@@ -185,6 +267,8 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     alertWebhookUrl: serverCfg.alert_webhook_url,
     pluginRegistryUrl: serverCfg.plugin_registry_url,
     restartBaseDelayMs: opts.restartBaseDelayMs,
+    allowPrivateOutbound: opts.allowPrivateOutbound,
+    outboundLookupFn: opts.outboundLookupFn,
   })
   await coordinator.init()
 
@@ -426,15 +510,8 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
 
     const method = c.req.method.toUpperCase()
     const isMutating = method !== "GET" && method !== "HEAD" && method !== "OPTIONS"
-    const isSecretRead =
-      c.req.path === "/api/v1/workspace/backup" ||
-      c.req.path === "/api/v1/audit" ||
-      c.req.path === "/api/v1/settings" ||
-      /^\/api\/v1\/ai\/[^/]+\/(?:artifacts\/[^/]+\/content|memory|profiles|relationships)$/.test(
-        c.req.path,
-      )
-    if ((isMutating || isSecretRead) && role !== "admin") {
-      return c.json({ ok: false, error: "Forbidden: 只读访客 (viewer) 无权执行该操作" }, 403)
+    if (role !== "admin" && !isViewerAllowedRequest(method, c.req.path)) {
+      return c.json({ ok: false, error: "Forbidden: 只读访客 (viewer) 无权访问该资源" }, 403)
     }
 
     await next()
@@ -593,13 +670,17 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     }
     const parsed = await assertSafeOutboundUrl(rawUrl, ["http:", "https:", "ws:", "wss:"], {
       resolveDns: true,
+      allowPrivate: true,
     })
     const timeoutMs = Math.min(5000, Math.max(300, Number(body.timeoutMs ?? 2500) || 2500))
     const start = Date.now()
     if (parsed.protocol === "ws:" || parsed.protocol === "wss:") {
       const result = await new Promise<{ reachable: boolean; latencyMs: number; error?: string }>(
         resolve => {
-          const ws = new WebSocket(parsed.toString(), { handshakeTimeout: timeoutMs })
+          const ws = new WebSocket(parsed.toString(), {
+            handshakeTimeout: timeoutMs,
+            lookup: createSafeOutboundLookup({ allowPrivate: true }) as any,
+          })
           const timer = setTimeout(() => {
             ws.terminate()
             resolve({ reachable: false, latencyMs: Date.now() - start, error: "连接超时" })
@@ -620,11 +701,15 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
-      const res = await fetch(parsed.toString(), {
-        method: "GET",
-        redirect: "manual",
-        signal: controller.signal,
-      })
+      const res = await safeOutboundFetch(
+        parsed.toString(),
+        {
+          method: "GET",
+          redirect: "manual",
+          signal: controller.signal,
+        },
+        { allowPrivate: true },
+      )
       return c.json({
         ok: true,
         reachable: true,
@@ -848,7 +933,10 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     const body = await c.req.json<{ providerId?: string; provider?: Record<string, any> }>()
     const rawUrl = typeof body?.provider?.baseUrl === "string" ? body.provider.baseUrl.trim() : ""
     if (rawUrl) {
-      await assertSafeOutboundUrl(rawUrl, ["http:", "https:"], { resolveDns: true })
+      await assertSafeOutboundUrl(rawUrl, ["http:", "https:"], {
+        resolveDns: true,
+        allowPrivate: Boolean(body?.provider?.allowLocalhost),
+      })
     }
     const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.probeProvider", body)
     return c.json({ ok: true, ...res })
@@ -1203,7 +1291,10 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
     const body = await c.req.json<Record<string, unknown>>()
     const rawSource = typeof body?.urlOrPath === "string" ? body.urlOrPath.trim() : ""
     if (rawSource && !rawSource.startsWith("base64://") && !rawSource.startsWith("data:")) {
-      await assertSafeOutboundUrl(rawSource, ["http:", "https:"], { resolveDns: true })
+      await assertSafeOutboundUrl(rawSource, ["http:", "https:"], {
+        resolveDns: true,
+        allowPrivate: false,
+      })
     }
     const res = await coordinator.callAiRpc(c.req.param("instance"), "ai.upsertSticker", body)
     return c.json({ ok: true, ...res })
@@ -1388,15 +1479,21 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
   const unsubBroadcast = coordinator.onBroadcast(frame => {
     for (const ws of wss.clients) {
       if (ws.readyState !== WebSocket.OPEN) continue
+      const wsRole = wsRoles.get(ws) ?? "viewer"
       if (frame.type === "log_batch") {
+        if (wsRole !== "admin") continue
         const subs = clientLogSubs.get(ws)
         if (!subs?.has(frame.projectKey)) continue
       } else if (frame.type === "packet_batch") {
+        if (wsRole !== "admin") continue
         const psubs = clientPacketSubs.get(ws)
         if (!psubs?.has(frame.projectKey)) continue
       } else if (frame.type === "ai_trace_batch") {
+        if (wsRole !== "admin") continue
         const tsubs = clientAiTraceSubs.get(ws)
         if (!tsubs?.has(frame.projectKey)) continue
+      } else if (frame.type === "tty_updated" || frame.type === "notices_updated") {
+        if (wsRole !== "admin") continue
       }
       sendWs(ws, frame)
     }
@@ -1444,15 +1541,15 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
 
     const [projects, notices] = await Promise.all([
       coordinator.listProjects(),
-      coordinator.listAllNotices(),
+      wsRole === "admin" ? coordinator.listAllNotices() : Promise.resolve([]),
     ])
     sendWs(ws, {
       type: "hello",
       bootId: coordinator.bootId,
       serverTime: Date.now(),
       projects,
-      notices,
-      tty: coordinator.getTtyState(),
+      notices: wsRole === "admin" ? notices : [],
+      tty: wsRole === "admin" ? coordinator.getTtyState() : createEmptyTtyState(),
     })
 
     ws.on("message", async raw => {
@@ -1464,26 +1561,39 @@ export async function startWebUiServer(opts: StartWebUiOptions = {}): Promise<We
       }
       if (msg.op === "ping") {
         sendWs(ws, { type: "pong", ts: Date.now() })
-      } else if (msg.op === "subscribe_logs" && msg.projectKey && !subs.has(msg.projectKey)) {
-        subs.add(msg.projectKey)
-        await coordinator.subscribeProjectLogs(msg.projectKey, msg.level ?? 0)
+      } else if (msg.op === "subscribe_logs") {
+        if (wsRole !== "admin") {
+          sendWs(ws, { type: "error", message: "Forbidden: 只读访客 (viewer) 无权订阅该数据流" })
+          return
+        }
+        if (msg.projectKey && !subs.has(msg.projectKey)) {
+          subs.add(msg.projectKey)
+          await coordinator.subscribeProjectLogs(msg.projectKey, msg.level ?? 0)
+        }
       } else if (msg.op === "unsubscribe_logs" && msg.projectKey && subs.has(msg.projectKey)) {
         subs.delete(msg.projectKey)
         await coordinator.unsubscribeProjectLogs(msg.projectKey)
-      } else if (
-        msg.op === "subscribe_packets" &&
-        wsRole === "admin" &&
-        msg.projectKey &&
-        !psubs.has(msg.projectKey)
-      ) {
-        psubs.add(msg.projectKey)
-        await coordinator.subscribeProjectPackets(msg.projectKey, msg.includeHeartbeat ?? false)
+      } else if (msg.op === "subscribe_packets") {
+        if (wsRole !== "admin") {
+          sendWs(ws, { type: "error", message: "Forbidden: 只读访客 (viewer) 无权订阅该数据流" })
+          return
+        }
+        if (msg.projectKey && !psubs.has(msg.projectKey)) {
+          psubs.add(msg.projectKey)
+          await coordinator.subscribeProjectPackets(msg.projectKey, msg.includeHeartbeat ?? false)
+        }
       } else if (msg.op === "unsubscribe_packets" && msg.projectKey && psubs.has(msg.projectKey)) {
         psubs.delete(msg.projectKey)
         await coordinator.unsubscribeProjectPackets(msg.projectKey)
-      } else if (msg.op === "subscribe_ai_trace" && msg.projectKey && !tsubs.has(msg.projectKey)) {
-        tsubs.add(msg.projectKey)
-        await coordinator.subscribeProjectAiTrace(msg.projectKey)
+      } else if (msg.op === "subscribe_ai_trace") {
+        if (wsRole !== "admin") {
+          sendWs(ws, { type: "error", message: "Forbidden: 只读访客 (viewer) 无权订阅该数据流" })
+          return
+        }
+        if (msg.projectKey && !tsubs.has(msg.projectKey)) {
+          tsubs.add(msg.projectKey)
+          await coordinator.subscribeProjectAiTrace(msg.projectKey)
+        }
       } else if (msg.op === "unsubscribe_ai_trace" && msg.projectKey && tsubs.has(msg.projectKey)) {
         tsubs.delete(msg.projectKey)
         await coordinator.unsubscribeProjectAiTrace(msg.projectKey)
