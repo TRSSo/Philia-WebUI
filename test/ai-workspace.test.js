@@ -23,6 +23,27 @@ function encodeFrame(obj) {
 function startMockAiManagerSocket(socketFilePath) {
   const providers = new Map()
   const artifacts = new Map()
+  const memories = new Map([
+    [
+      "mem_slang_01",
+      {
+        id: "mem_slang_01",
+        scope: "group:9001",
+        kind: "slang",
+        content: "坐牢：指深渊反复重开未能满星",
+        sourceRole: "member",
+        trustScore: 0.72,
+        evidenceCount: 2,
+        authors: ["u_101", "u_102"],
+        status: "staged",
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+    ],
+  ])
+  const profiles = new Map()
+  const relationships = new Map()
+  const personaBindings = new Map()
   const reminders = new Map([
     [
       "rmd_01",
@@ -34,12 +55,23 @@ function startMockAiManagerSocket(socketFilePath) {
         creatorId: "u_101",
         message: "深渊结算提醒",
         fireAt: Date.now() + 3600_000,
+        recurrence: "daily@20:00",
+        personaVoiced: true,
         status: "pending",
         createdAt: Date.now(),
       },
     ],
   ])
   const installedPresets = new Set()
+  let routingCfg = {
+    defaultProviderId: "prv_openai",
+    defaultModel: "gpt-4.1-mini",
+    fallbackChain: [],
+    tiers: {},
+    maxInteractiveConcurrency: 8,
+    maxBackgroundConcurrency: 3,
+    cooldownMs: 60000,
+  }
   let builtinCfg = {
     tools: {
       webSearch: true,
@@ -48,6 +80,7 @@ function startMockAiManagerSocket(socketFilePath) {
       scheduleReminder: true,
       sendSticker: true,
       generateImage: false,
+      groupRecap: true,
     },
     webSearch: {
       provider: "auto",
@@ -113,28 +146,75 @@ function startMockAiManagerSocket(socketFilePath) {
             cooldownProvidersCount: 0,
             interactiveActive: 0,
             backgroundActive: 0,
-            personasCount: 1,
+            personasCount: 4,
             groupPoliciesCount: 0,
             delegatesCount: installedPresets.size,
             mcpServersCount: 0,
             skillsCount: 0,
             knowledgeDocsCount: 0,
-            activeMemoriesCount: 0,
+            activeMemoriesCount: [...memories.values()].filter(m => m.status === "active").length,
+            userProfilesCount: profiles.size,
+            relationshipsCount: relationships.size,
             stickersCount: 0,
             artifactsCount: artifacts.size,
             pendingApprovalsCount: 0,
             pendingRemindersCount: reminders.size,
-            enabledBuiltinsCount: 5,
-            routing: {
-              defaultProviderId: "prv_openai",
-              defaultModel: "gpt-4.1-mini",
-              fallbackChain: [],
-              tiers: {},
-              maxInteractiveConcurrency: 8,
-              maxBackgroundConcurrency: 3,
-              cooldownMs: 60000,
+            enabledBuiltinsCount: 6,
+            routing: routingCfg,
+            telemetry: {
+              windowTraces: 12,
+              llmCalls: 5,
+              toolCalls: 2,
+              totalInputTokens: 4000,
+              totalOutputTokens: 900,
+              totalCachedTokens: 3200,
+              totalReasoningTokens: 250,
+              cacheHitRate: 80,
+              avgLlmLatencyMs: 310,
+              byModel: [],
             },
           }
+        } else if (msg.name === "ai.getTelemetrySummary") {
+          data = {
+            telemetry: {
+              windowTraces: 12,
+              llmCalls: 5,
+              toolCalls: 2,
+              totalInputTokens: 4000,
+              totalOutputTokens: 900,
+              totalCachedTokens: 3200,
+              totalReasoningTokens: 250,
+              cacheHitRate: 80,
+              avgLlmLatencyMs: 310,
+              byModel: [
+                {
+                  modelKey: "prv_openai/gpt-4.1-mini",
+                  calls: 5,
+                  inputTokens: 4000,
+                  outputTokens: 900,
+                  cachedTokens: 3200,
+                  avgLatencyMs: 310,
+                },
+              ],
+            },
+          }
+        } else if (msg.name === "ai.getRouting") {
+          data = { routing: routingCfg }
+        } else if (msg.name === "ai.saveRouting") {
+          const d = msg.data || {}
+          const mergedTiers = { ...routingCfg.tiers }
+          if (d.tiers && typeof d.tiers === "object") {
+            for (const [k, v] of Object.entries(d.tiers)) {
+              if (v === null) delete mergedTiers[k]
+              else mergedTiers[k] = v
+            }
+          }
+          routingCfg = {
+            ...routingCfg,
+            ...d,
+            tiers: mergedTiers,
+          }
+          data = { routing: routingCfg }
         } else if (msg.name === "ai.getBuiltinConfig") {
           data = { config: builtinCfg }
         } else if (msg.name === "ai.saveBuiltinConfig") {
@@ -168,6 +248,193 @@ function startMockAiManagerSocket(socketFilePath) {
           const pid = String(msg.data?.id || "")
           installedPresets.add(pid)
           data = { ok: true, presetId: pid, kind: "delegate", targetId: "dlg_yunzai_panel" }
+        } else if (msg.name === "ai.listPersonaTemplates") {
+          data = {
+            templates: [
+              {
+                id: "builtin_nightowl",
+                category: "夜猫技术搭子",
+                name: "阿岚",
+                tagline: "深夜在线的排障熟人，短句一针见血",
+                prompt: "你是阿岚，骨在神先。",
+                temperature: 0.72,
+              },
+            ],
+          }
+        } else if (msg.name === "ai.applyPersonaTemplate") {
+          const tplId = String(msg.data?.templateId || "")
+          if (msg.data?.bindGlobal) {
+            personaBindings.set("global:default", {
+              scopeType: "global",
+              scopeId: "default",
+              personaId: tplId,
+              updatedBy: "webui_admin",
+              updatedAt: Date.now(),
+            })
+          }
+          data = {
+            ok: true,
+            persona: {
+              id: tplId,
+              name: "阿岚",
+              prompt: "你是阿岚，骨在神先。",
+              temperature: 0.72,
+              voiceEnabled: false,
+              isBuiltin: true,
+              compiledHash: "a1b2c3d4e5f60718",
+              updatedAt: Date.now(),
+            },
+          }
+        } else if (msg.name === "ai.listPersonaBindings") {
+          data = { bindings: [...personaBindings.values()] }
+        } else if (msg.name === "ai.dryRunChat") {
+          const userText = String(msg.data?.userText || "")
+          const seriousOverride = /database is locked|报错|stack/i.test(userText)
+          data = {
+            persona: {
+              id: "builtin_nightowl",
+              name: "阿岚",
+              prompt: "你是阿岚，骨在神先。",
+              temperature: 0.72,
+              voiceEnabled: false,
+              updatedAt: Date.now(),
+            },
+            systemPrompt: "【身份】你是阿岚。骨在神先。",
+            stablePrefixHash: "f00dbabe1234567890abcdef",
+            dynamicTurnContent: `<interaction_state serious="${seriousOverride}" />\n${userText}`,
+            selectedTier: seriousOverride ? "agent" : "chat",
+            seriousOverride,
+            recalledMemories: [],
+            relationship: {
+              scope: "group:9001",
+              userId: msg.data?.userId || "u_101",
+              userName: "测试群友",
+              affinity: 32,
+              stage: "familiar",
+              dailyDelta: 1,
+              dailyBucket: "2027-01-01",
+              interactionCount: 6,
+              interactionDays: 2,
+              lastInteractionAt: Date.now(),
+              customNickname: "",
+              impressionTags: [],
+              updatedAt: Date.now(),
+            },
+            mood: {
+              scope: "group:9001",
+              mood: "calm",
+              socialBattery: 88,
+              recentSpamScore: 0,
+              updatedAt: Date.now(),
+            },
+            llmExecuted: Boolean(msg.data?.executeLlm),
+            llmSkippedReason: msg.data?.executeLlm ? undefined : "PREVIEW_ONLY",
+          }
+        } else if (msg.name === "ai.listMemory") {
+          const all = [...memories.values()].filter(m => {
+            if (msg.data?.scope && m.scope !== msg.data.scope) return false
+            if (msg.data?.status && m.status !== msg.data.status) return false
+            return true
+          })
+          data = { memories: all }
+        } else if (msg.name === "ai.upsertMemory") {
+          const d = msg.data || {}
+          const id = d.id || `mem_${memories.size + 1}`
+          const rec = {
+            id,
+            scope: d.scope || "global_public",
+            kind: d.kind || "fact",
+            slotKey: d.slotKey || undefined,
+            content: d.content,
+            sourceRole: "owner",
+            trustScore: 1,
+            evidenceCount: 1,
+            authors: ["webui_admin"],
+            status: d.status || "active",
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          }
+          memories.set(id, rec)
+          data = { memory: rec }
+        } else if (msg.name === "ai.setMemoryStatus") {
+          const found = memories.get(String(msg.data?.id || ""))
+          if (found) {
+            found.status = msg.data.status
+            found.updatedAt = Date.now()
+          }
+          data = { memory: found }
+        } else if (msg.name === "ai.listUserProfiles") {
+          data = { profiles: [...profiles.values()] }
+        } else if (msg.name === "ai.upsertUserProfile") {
+          const d = msg.data || {}
+          const key = `${d.scope}:${d.userId}`
+          const rec = {
+            scope: d.scope,
+            userId: d.userId,
+            displayName: d.displayName || d.userId,
+            summaryText: d.summaryText,
+            traits: d.traits || [],
+            preferences: d.preferences || [],
+            topics: d.topics || [],
+            sourceMemoryCount: 3,
+            version: 1,
+            updatedAt: Date.now(),
+          }
+          profiles.set(key, rec)
+          data = { profile: rec }
+        } else if (msg.name === "ai.deleteUserProfile") {
+          const key = `${msg.data?.scope}:${msg.data?.userId}`
+          data = { deleted: profiles.delete(key) }
+        } else if (msg.name === "ai.listRelationships") {
+          data = { relationships: [...relationships.values()] }
+        } else if (msg.name === "ai.upsertRelationship") {
+          const d = msg.data || {}
+          const key = `${d.scope}:${d.userId}`
+          const rec = {
+            scope: d.scope,
+            userId: d.userId,
+            userName: d.userName || d.userId,
+            affinity: Number(d.affinity ?? 50),
+            stage: Number(d.affinity ?? 50) >= 80 ? "close" : "familiar",
+            dailyDelta: 0,
+            dailyBucket: "2027-01-01",
+            interactionCount: 10,
+            interactionDays: 3,
+            lastInteractionAt: Date.now(),
+            customNickname: d.customNickname || "",
+            impressionTags: d.impressionTags || [],
+            updatedAt: Date.now(),
+          }
+          relationships.set(key, rec)
+          data = { relationship: rec }
+        } else if (msg.name === "ai.getMoodState") {
+          data = {
+            mood: {
+              scope: msg.data?.scope || "global_public",
+              mood: "calm",
+              socialBattery: 92,
+              recentSpamScore: 0,
+              updatedAt: Date.now(),
+            },
+          }
+        } else if (msg.name === "ai.listStickerCandidates") {
+          data = {
+            candidates: [
+              {
+                scope: "group:9001",
+                sha256: "abc12345",
+                dhash: "00ff00ff00ff00ff",
+                mimeType: "image/png",
+                width: 240,
+                height: 240,
+                seenCount: 4,
+                senders: ["u_101", "u_102"],
+                status: "observing",
+                caption: "猫猫点头认可",
+                updatedAt: Date.now(),
+              },
+            ],
+          }
         } else if (msg.name === "ai.listReminders") {
           data = { reminders: [...reminders.values()] }
         } else if (msg.name === "ai.deleteReminder") {
@@ -236,7 +503,7 @@ function startMockAiManagerSocket(socketFilePath) {
   })
 }
 
-test("Philia-WebUI AI control-plane RPC proxy, builtins/presets/reminders, RBAC, SSRF guard, CSP artifact sandbox & live WS ai_trace_batch", async () => {
+test("Philia-WebUI AI Studio RPC proxy, tier routing, persona templates/dry-run, memory/profiles/relationships/telemetry, RBAC, SSRF guard, CSP artifact sandbox & live WS ai_trace_batch", async () => {
   const wsRoot = fs.mkdtempSync(path.join(os.tmpdir(), "philia-webui-ai-"))
   const appDir = path.join(wsRoot, "Project", "App", "ai-main")
   const pluginDir = path.join(wsRoot, "plugin", "Philia-App-AI")
@@ -311,7 +578,7 @@ test("Philia-WebUI AI control-plane RPC proxy, builtins/presets/reminders, RBAC,
     assert.deepEqual(aiProj.capabilities, ["ai"])
     assert.equal(aiProj.state, "RUNNING_CLEAN")
 
-    // 3. 模型提供商增删改查、密钥脱敏与 SSRF 云元数据探测拦截
+    // 3. 模型提供商增删改查、三层分级路由保存、密钥脱敏与 SSRF 云元数据探测拦截
     const createPrv = await fetch(`${srv.url}/api/v1/ai/ai-main/providers`, {
       method: "POST",
       headers: adminHeaders,
@@ -330,6 +597,26 @@ test("Philia-WebUI AI control-plane RPC proxy, builtins/presets/reminders, RBAC,
     assert.equal(createdPrvJson.provider.hasApiKey, true)
     assert.equal("apiKey" in createdPrvJson.provider, false)
 
+    const saveTierRes = await fetch(`${srv.url}/api/v1/ai/ai-main/routing`, {
+      method: "PUT",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        tiers: {
+          auxiliary: { providerId: "prv_openai", model: "gpt-4.1-nano", maxOutputTokens: 512 },
+          agent: {
+            providerId: "prv_openai",
+            model: "o4-mini",
+            reasoningEffort: "medium",
+            maxOutputTokens: 4096,
+          },
+        },
+      }),
+    })
+    const savedTierJson = await saveTierRes.json()
+    assert.equal(savedTierJson.ok, true)
+    assert.equal(savedTierJson.routing.tiers.auxiliary.model, "gpt-4.1-nano")
+    assert.equal(savedTierJson.routing.tiers.agent.reasoningEffort, "medium")
+
     const ssrfProbe = await fetch(`${srv.url}/api/v1/ai/ai-main/providers/probe`, {
       method: "POST",
       headers: adminHeaders,
@@ -342,18 +629,19 @@ test("Philia-WebUI AI control-plane RPC proxy, builtins/presets/reminders, RBAC,
     })
     assert.equal(ssrfProbe.status, 400)
 
-    // 3b. 内置能力路由配置脱敏、一键预设启用与定时提醒管理
+    // 3b. 内置能力路由配置脱敏、一键预设启用与周期定时提醒管理
     const putBuiltins = await fetch(`${srv.url}/api/v1/ai/ai-main/builtins`, {
       method: "PUT",
       headers: adminHeaders,
       body: JSON.stringify({
-        tools: { generateImage: true },
+        tools: { generateImage: true, groupRecap: true },
         webSearch: { provider: "tavily", apiKey: "tvly-secret-999", maxResults: 5 },
       }),
     })
     const putBuiltinsJson = await putBuiltins.json()
     assert.equal(putBuiltinsJson.ok, true)
     assert.equal(putBuiltinsJson.config.tools.generateImage, true)
+    assert.equal(putBuiltinsJson.config.tools.groupRecap, true)
     assert.equal(putBuiltinsJson.config.webSearch.hasApiKey, true)
     assert.equal("apiKey" in putBuiltinsJson.config.webSearch, false)
 
@@ -372,10 +660,11 @@ test("Philia-WebUI AI control-plane RPC proxy, builtins/presets/reminders, RBAC,
     assert.equal(applyPresetJson.targetId, "dlg_yunzai_panel")
 
     const remindersRes = await fetch(`${srv.url}/api/v1/ai/ai-main/reminders`, {
-      headers: viewerHeaders,
+      headers: adminHeaders,
     })
     const remindersJson = await remindersRes.json()
     assert.equal(remindersJson.reminders.length, 1)
+    assert.equal(remindersJson.reminders[0].recurrence, "daily@20:00")
 
     const delReminderRes = await fetch(`${srv.url}/api/v1/ai/ai-main/reminders/rmd_01`, {
       method: "DELETE",
@@ -383,11 +672,162 @@ test("Philia-WebUI AI control-plane RPC proxy, builtins/presets/reminders, RBAC,
     })
     assert.equal((await delReminderRes.json()).deleted, true)
 
-    // 4. Viewer 只读访客权限校验：允许读取 overview，禁止修改配置，禁止下载落盘原始产物内容
-    const viewerOv = await fetch(`${srv.url}/api/v1/ai/ai-main/overview`, {
-      headers: viewerHeaders,
+    // 3c. AI Studio 新增端点：人格模板库、零副作用沙盒试聊 (Dry-Run)、记忆晋升、用户画像、好感度关系与遥测摘要
+    const tplRes = await fetch(`${srv.url}/api/v1/ai/ai-main/personas/templates`, {
+      headers: adminHeaders,
     })
-    assert.equal(viewerOv.status, 200)
+    const tplJson = await tplRes.json()
+    assert.equal(tplJson.ok, true)
+    assert.equal(tplJson.templates[0].id, "builtin_nightowl")
+
+    const applyTplRes = await fetch(
+      `${srv.url}/api/v1/ai/ai-main/personas/templates/builtin_nightowl/apply`,
+      {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ bindGlobal: true }),
+      },
+    )
+    const applyTplJson = await applyTplRes.json()
+    assert.equal(applyTplJson.ok, true)
+    assert.equal(applyTplJson.persona.name, "阿岚")
+
+    const bindingsRes = await fetch(`${srv.url}/api/v1/ai/ai-main/personas/bindings`, {
+      headers: adminHeaders,
+    })
+    assert.equal((await bindingsRes.json()).bindings.length, 1)
+
+    // Viewer 禁止触发 dry-run POST (RBAC 403)
+    const viewerDryRun = await fetch(`${srv.url}/api/v1/ai/ai-main/dry-run`, {
+      method: "POST",
+      headers: viewerHeaders,
+      body: JSON.stringify({ userText: "测试" }),
+    })
+    assert.equal(viewerDryRun.status, 403)
+
+    const adminDryRun = await fetch(`${srv.url}/api/v1/ai/ai-main/dry-run`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        scene: "group",
+        groupId: "9001",
+        userId: "u_101",
+        userText: "线上报 database is locked 怎么排查？",
+        executeLlm: false,
+      }),
+    })
+    const dryJson = await adminDryRun.json()
+    assert.equal(dryJson.ok, true)
+    assert.equal(dryJson.result.seriousOverride, true)
+    assert.equal(dryJson.result.selectedTier, "agent")
+    assert.equal(dryJson.result.llmExecuted, false)
+
+    // dry-run 省略 executeLlm 时默认保持零成本预览 (false)
+    const defaultDryRun = await fetch(`${srv.url}/api/v1/ai/ai-main/dry-run`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ scene: "private", userId: "u_101", userText: "默认仅预览前缀" }),
+    })
+    assert.equal((await defaultDryRun.json()).result.llmExecuted, false)
+
+    // POST /stickers 对 http(s) URL 强制执行 SSRF 内网/元数据拦截
+    const ssrfSticker = await fetch(`${srv.url}/api/v1/ai/ai-main/stickers`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        name: "bad",
+        urlOrPath: "http://169.254.169.254/latest/meta-data/sticker.png",
+      }),
+    })
+    assert.equal(ssrfSticker.status, 400)
+
+    // 记忆槽位写入与 staged 黑话一键激活
+    const promoteMemRes = await fetch(`${srv.url}/api/v1/ai/ai-main/memory/mem_slang_01/status`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ status: "active" }),
+    })
+    assert.equal((await promoteMemRes.json()).memory.status, "active")
+
+    const upsertMemRes = await fetch(`${srv.url}/api/v1/ai/ai-main/memory`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        scope: "private:u_101",
+        kind: "preference",
+        slotKey: "editor",
+        content: "偏好使用 Neovim",
+      }),
+    })
+    assert.equal((await upsertMemRes.json()).memory.slotKey, "editor")
+
+    // 用户画像、好感度关系、情绪电量、群有机表情候选与 KV 遥测读取
+    const profUpsert = await fetch(`${srv.url}/api/v1/ai/ai-main/profiles`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        scope: "private:u_101",
+        userId: "u_101",
+        displayName: "测试开发者",
+        summaryText: "熟悉 Linux 与 SQLite 调优",
+        preferences: ["Neovim", "TypeScript"],
+      }),
+    })
+    assert.equal((await profUpsert.json()).profile.displayName, "测试开发者")
+
+    const relUpsert = await fetch(`${srv.url}/api/v1/ai/ai-main/relationships`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        scope: "group:9001",
+        userId: "u_101",
+        affinity: 86,
+        customNickname: "老搭档",
+      }),
+    })
+    const relJson = await relUpsert.json()
+    assert.equal(relJson.relationship.stage, "close")
+    assert.equal(relJson.relationship.customNickname, "老搭档")
+
+    const moodRes = await fetch(`${srv.url}/api/v1/ai/ai-main/mood?scope=group:9001`, {
+      headers: adminHeaders,
+    })
+    assert.equal((await moodRes.json()).mood.socialBattery, 92)
+
+    const stkCandsRes = await fetch(`${srv.url}/api/v1/ai/ai-main/stickers/candidates`, {
+      headers: adminHeaders,
+    })
+    assert.equal((await stkCandsRes.json()).candidates.length, 1)
+
+    const telemetryRes = await fetch(`${srv.url}/api/v1/ai/ai-main/telemetry?limit=200`, {
+      headers: adminHeaders,
+    })
+    const telemetryJson = await telemetryRes.json()
+    assert.equal(telemetryJson.telemetry.cacheHitRate, 80)
+
+    // 4. Viewer 只读访客权限校验：严禁访问任何 /api/v1/ai/:instance/* 子路由，禁止修改配置，禁止下载落盘原始产物内容
+    for (const secretEndpoint of [
+      "overview",
+      "traces",
+      "telemetry",
+      "reminders",
+      "personas",
+      "personas/templates",
+      "personas/bindings",
+      "stickers",
+      "stickers/candidates",
+      "mood",
+      "artifacts",
+      "approvals",
+      "memory",
+      "profiles",
+      "relationships",
+    ]) {
+      const secretRes = await fetch(`${srv.url}/api/v1/ai/ai-main/${secretEndpoint}`, {
+        headers: viewerHeaders,
+      })
+      assert.equal(secretRes.status, 403, `viewer must receive 403 on /${secretEndpoint}`)
+    }
 
     const viewerMut = await fetch(`${srv.url}/api/v1/ai/ai-main/providers`, {
       method: "POST",

@@ -266,6 +266,7 @@ test("crash auto-restart supervision backs off and trips circuit breaker after 5
     autoRestart: true,
     alertWebhookUrl: `http://127.0.0.1:${hookPort}/alert`,
     restartBaseDelayMs: 5000,
+    allowPrivateOutbound: true,
   })
   try {
     const rec = srv.coordinator.ensureRuntimeRecord("app", "flaky")
@@ -347,6 +348,7 @@ test("plugin market merges remote registry catalog and filters by runtime and ke
     port: 0,
     token: "market-token-1234",
     pluginRegistryUrl: `http://127.0.0.1:${regPort}/registry.json`,
+    allowPrivateOutbound: true,
   })
   try {
     const authHeaders = { Authorization: "Bearer market-token-1234" }
@@ -482,6 +484,7 @@ test("plugin market surfaces remoteRegistryWarning when remote registry fails", 
     port: 0,
     token: "warn-token-1234",
     pluginRegistryUrl: `http://127.0.0.1:${badPort}/broken.json`,
+    allowPrivateOutbound: true,
   })
   try {
     const res = await (

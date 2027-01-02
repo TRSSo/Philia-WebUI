@@ -3,6 +3,8 @@ import dns from "node:dns/promises"
 import fss from "node:fs"
 import fs from "node:fs/promises"
 import type { IncomingMessage } from "node:http"
+import http from "node:http"
+import https from "node:https"
 import net from "node:net"
 import Path from "node:path"
 import { ulid } from "ulid"
@@ -16,36 +18,204 @@ export class HttpError extends Error {
   }
 }
 
+export type OutboundLookupAddress = { address: string; family: number }
+export type OutboundLookupFn = (
+  hostname: string,
+  options: { all: true; verbatim: true },
+) => Promise<OutboundLookupAddress[]>
+
+export interface SafeOutboundOptions {
+  resolveDns?: boolean
+  allowPrivate?: boolean
+  lookupFn?: OutboundLookupFn
+}
+
+export interface SafeOutboundFetchOptions extends SafeOutboundOptions {
+  maxRedirects?: number
+  maxBodyBytes?: number
+}
+
+function expandIpv6(raw: string): number[] | null {
+  const ip = raw.toLowerCase()
+  if (!ip.includes(":")) return null
+  const halves = ip.split("::")
+  if (halves.length > 2) return null
+
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return []
+    const out: number[] = []
+    const parts = side.split(":")
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i]
+      if (part.includes(".")) {
+        if (i !== parts.length - 1) return null
+        const octets = part.split(".").map(Number)
+        if (octets.length !== 4 || octets.some(n => !Number.isInteger(n) || n < 0 || n > 255)) {
+          return null
+        }
+        out.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3])
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(part)) return null
+        out.push(Number.parseInt(part, 16))
+      }
+    }
+    return out
+  }
+
+  const left = parseSide(halves[0])
+  if (!left) return null
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null
+  }
+  const right = parseSide(halves[1])
+  if (!right) return null
+  const missing = 8 - left.length - right.length
+  if (missing < 0) return null
+  return [...left, ...new Array<number>(missing).fill(0), ...right]
+}
+
+function parseIpv4Octets(rawIp: string): [number, number, number, number] | null {
+  const ip = rawIp.replace(/^\[|\]$/g, "").toLowerCase()
+  if (net.isIPv4(ip)) {
+    const octets = ip.split(".").map(Number)
+    if (octets.length === 4 && octets.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) {
+      return [octets[0], octets[1], octets[2], octets[3]]
+    }
+    return null
+  }
+  const groups = expandIpv6(ip)
+  if (!groups) return null
+  // IPv4-mapped IPv6 ::ffff:0:0/96
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0xffff
+  ) {
+    return [(groups[6] >> 8) & 0xff, groups[6] & 0xff, (groups[7] >> 8) & 0xff, groups[7] & 0xff]
+  }
+  return null
+}
+
 export function isMetadataOrLinkLocalIp(rawIp: string): boolean {
   const ip = rawIp.replace(/^\[|\]$/g, "").toLowerCase()
+  const v4 = parseIpv4Octets(ip)
+  if (v4) {
+    const [a, b, c, d] = v4
+    // 169.254.0.0/16 link-local & cloud metadata
+    if (a === 169 && b === 254) return true
+    // 100.100.100.200 Alibaba Cloud metadata
+    if (a === 100 && b === 100 && c === 100 && d === 200) return true
+    return false
+  }
+  const groups = expandIpv6(ip)
+  if (!groups) return false
+  // fd00:ec2::254 AWS IPv6 IMDS
   if (
-    ip === "169.254.169.254" ||
-    ip === "100.100.100.200" ||
-    ip === "fd00:ec2::254" ||
-    ip === "::ffff:a9fe:a9fe" ||
-    ip === "::ffff:169.254.169.254" ||
-    ip === "::ffff:6464:64c8" ||
-    ip === "::ffff:100.100.100.200"
+    groups[0] === 0xfd00 &&
+    groups[1] === 0x0ec2 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0 &&
+    groups[6] === 0 &&
+    groups[7] === 0x0254
   ) {
     return true
   }
-  if (ip.startsWith("169.254.") || ip.startsWith("::ffff:169.254.")) return true
+  // fe80::/10 link-local
+  if ((groups[0] & 0xffc0) === 0xfe80) return true
+  return false
+}
+
+export function isAlwaysBlockedIp(rawIp: string): boolean {
+  if (isMetadataOrLinkLocalIp(rawIp)) return true
+  const ip = rawIp.replace(/^\[|\]$/g, "").toLowerCase()
+  const v4 = parseIpv4Octets(ip)
+  if (v4) {
+    const [a] = v4
+    if (a === 0) return true // 0.0.0.0/8 unspecified/current
+    if (a >= 224) return true // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+    return false
+  }
+  const groups = expandIpv6(ip)
+  if (!groups) return false
+  // :: unspecified
+  if (groups.every(g => g === 0)) return true
+  // ff00::/8 multicast
+  if ((groups[0] & 0xff00) === 0xff00) return true
+  return false
+}
+
+export function isPrivateOrReservedIp(rawIp: string): boolean {
+  if (isAlwaysBlockedIp(rawIp)) return true
+  const ip = rawIp.replace(/^\[|\]$/g, "").toLowerCase()
+  const v4 = parseIpv4Octets(ip)
+  if (v4) {
+    const [a, b, c] = v4
+    if (a === 10) return true // 10.0.0.0/8
+    if (a === 100 && b >= 64 && b <= 127) return true // 100.64.0.0/10 CGNAT
+    if (a === 127) return true // 127.0.0.0/8 loopback
+    if (a === 172 && b >= 16 && b <= 31) return true // 172.16.0.0/12
+    if (a === 192 && b === 0 && c === 0) return true // 192.0.0.0/24
+    if (a === 192 && b === 0 && c === 2) return true // 192.0.2.0/24 TEST-NET-1
+    if (a === 192 && b === 168) return true // 192.168.0.0/16
+    if (a === 198 && (b === 18 || b === 19)) return true // 198.18.0.0/15
+    if (a === 198 && b === 51 && c === 100) return true // 198.51.100.0/24 TEST-NET-2
+    if (a === 203 && b === 0 && c === 113) return true // 203.0.113.0/24 TEST-NET-3
+    return false
+  }
+  const groups = expandIpv6(ip)
+  if (!groups) return false
+  // ::1 loopback
+  if (groups.slice(0, 7).every(g => g === 0) && groups[7] === 1) return true
+  // fc00::/7 ULA
+  if ((groups[0] & 0xfe00) === 0xfc00) return true
+  // 64:ff9b::/96 NAT64 well-known prefix
   if (
-    ip.startsWith("fe80:") ||
-    ip.startsWith("fe90:") ||
-    ip.startsWith("fea0:") ||
-    ip.startsWith("feb0:")
+    groups[0] === 0x0064 &&
+    groups[1] === 0xff9b &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0
   ) {
+    return true
+  }
+  // 2001:db8::/32 documentation
+  if (groups[0] === 0x2001 && groups[1] === 0x0db8) return true
+  return false
+}
+
+function isDisallowedHostname(host: string, allowPrivate: boolean): boolean {
+  if (!host) return true
+  if (
+    host === "metadata.google.internal" ||
+    host === "metadata.internal" ||
+    host === "instance-data"
+  ) {
+    return true
+  }
+  if (!allowPrivate && (host === "localhost" || host.endsWith(".localhost"))) {
     return true
   }
   return false
 }
 
+function isDisallowedIp(ip: string, allowPrivate: boolean): boolean {
+  return allowPrivate ? isAlwaysBlockedIp(ip) : isPrivateOrReservedIp(ip)
+}
+
 export async function assertSafeOutboundUrl(
   rawUrl: string,
   allowedProtocols: string[] = ["http:", "https:"],
-  opts: { resolveDns?: boolean } = {},
+  opts: SafeOutboundOptions = {},
 ): Promise<URL> {
+  const allowPrivate = Boolean(opts.allowPrivate)
+  const lookupFn: OutboundLookupFn = opts.lookupFn ?? ((hostname, o) => dns.lookup(hostname, o))
+
   let parsed: URL
   try {
     parsed = new URL(rawUrl.trim())
@@ -56,24 +226,281 @@ export async function assertSafeOutboundUrl(
     throw new HttpError(400, `仅支持 ${allowedProtocols.join("/")} 协议`)
   }
   const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase()
-  if (
-    !host ||
-    host === "metadata.google.internal" ||
-    host === "metadata.internal" ||
-    host === "instance-data" ||
-    isMetadataOrLinkLocalIp(host)
-  ) {
-    throw new HttpError(400, "已拦截不安全的云元数据或链路本地地址请求")
+  if (isDisallowedHostname(host, allowPrivate)) {
+    throw new HttpError(400, "已拦截不安全的云元数据或内网地址请求")
   }
-  if (opts.resolveDns && net.isIP(host) === 0 && host !== "localhost") {
-    const addrs = await dns.lookup(host, { all: true }).catch(() => [])
+  if (net.isIP(host) !== 0) {
+    if (isDisallowedIp(host, allowPrivate)) {
+      throw new HttpError(
+        400,
+        allowPrivate
+          ? "已拦截不安全的云元数据或链路本地地址请求"
+          : "已拦截不安全的内网、保留或云元数据地址请求",
+      )
+    }
+    return parsed
+  }
+  if (opts.resolveDns) {
+    let addrs: OutboundLookupAddress[]
+    try {
+      addrs = await lookupFn(host, { all: true, verbatim: true })
+    } catch {
+      throw new HttpError(400, "DNS 解析失败，已拦截出站请求")
+    }
+    if (!Array.isArray(addrs) || addrs.length === 0) {
+      throw new HttpError(400, "DNS 解析结果为空，已拦截出站请求")
+    }
     for (const entry of addrs) {
-      if (isMetadataOrLinkLocalIp(entry.address)) {
-        throw new HttpError(400, "已拦截解析到云元数据或链路本地地址的请求")
+      if (!entry?.address || isDisallowedIp(entry.address, allowPrivate)) {
+        throw new HttpError(
+          400,
+          allowPrivate
+            ? "已拦截解析到云元数据或链路本地地址的请求"
+            : "已拦截解析到内网、保留或云元数据地址的请求",
+        )
       }
     }
   }
   return parsed
+}
+
+export function createSafeOutboundLookup(opts: SafeOutboundOptions = {}) {
+  const allowPrivate = Boolean(opts.allowPrivate)
+  const lookupFn: OutboundLookupFn = opts.lookupFn ?? ((hostname, o) => dns.lookup(hostname, o))
+
+  return (
+    hostname: string,
+    options:
+      | { all?: boolean; family?: number }
+      | ((err: NodeJS.ErrnoException | null, address: any, family?: number) => void),
+    callback?: (err: NodeJS.ErrnoException | null, address: any, family?: number) => void,
+  ): void => {
+    const cb = typeof options === "function" ? options : callback
+    const lookupOpts = typeof options === "function" ? {} : (options ?? {})
+    if (!cb) return
+
+    const bare = hostname.replace(/^\[|\]$/g, "").toLowerCase()
+    if (isDisallowedHostname(bare, allowPrivate)) {
+      cb(new HttpError(400, "已拦截不安全的云元数据或内网地址请求") as NodeJS.ErrnoException, "")
+      return
+    }
+    const ipFamily = net.isIP(bare)
+    if (ipFamily !== 0) {
+      if (isDisallowedIp(bare, allowPrivate)) {
+        cb(
+          new HttpError(400, "已拦截不安全的内网、保留或云元数据地址请求") as NodeJS.ErrnoException,
+          "",
+        )
+        return
+      }
+      if (lookupOpts.all) {
+        cb(null, [{ address: bare, family: ipFamily }])
+      } else {
+        cb(null, bare, ipFamily)
+      }
+      return
+    }
+
+    lookupFn(bare, { all: true, verbatim: true })
+      .then(addrs => {
+        if (!Array.isArray(addrs) || addrs.length === 0) {
+          cb(new HttpError(400, "DNS 解析结果为空，已拦截出站请求") as NodeJS.ErrnoException, "")
+          return
+        }
+        for (const entry of addrs) {
+          if (!entry?.address || isDisallowedIp(entry.address, allowPrivate)) {
+            cb(
+              new HttpError(
+                400,
+                "已拦截解析到内网、保留或云元数据地址的请求",
+              ) as NodeJS.ErrnoException,
+              "",
+            )
+            return
+          }
+        }
+        const preferred =
+          lookupOpts.family === 4 || lookupOpts.family === 6
+            ? addrs.filter(a => a.family === lookupOpts.family)
+            : addrs
+        const selected = preferred.length > 0 ? preferred : addrs
+        if (lookupOpts.all) {
+          cb(null, selected)
+        } else {
+          cb(null, selected[0].address, selected[0].family)
+        }
+      })
+      .catch(() => {
+        cb(new HttpError(400, "DNS 解析失败，已拦截出站请求") as NodeJS.ErrnoException, "")
+      })
+  }
+}
+
+export async function safeOutboundFetch(
+  rawUrl: string,
+  init: RequestInit = {},
+  opts: SafeOutboundFetchOptions = {},
+): Promise<Response> {
+  const allowPrivate = Boolean(opts.allowPrivate)
+  const maxRedirects = opts.maxRedirects ?? 5
+  const maxBodyBytes = opts.maxBodyBytes ?? 10 * 1024 * 1024
+  const redirectMode = init.redirect ?? "follow"
+  const safeLookup = createSafeOutboundLookup({
+    allowPrivate,
+    lookupFn: opts.lookupFn,
+  })
+
+  let currentUrl = await assertSafeOutboundUrl(rawUrl, ["http:", "https:"], {
+    allowPrivate,
+    resolveDns: false,
+  })
+  let method = (init.method ?? "GET").toUpperCase()
+  const baseHeaders = new Headers(init.headers)
+  let bodyBuf: Buffer | undefined
+  if (init.body !== undefined && init.body !== null) {
+    if (typeof init.body === "string") {
+      bodyBuf = Buffer.from(init.body, "utf8")
+    } else if (init.body instanceof Uint8Array) {
+      bodyBuf = Buffer.from(init.body)
+    } else if (init.body instanceof ArrayBuffer) {
+      bodyBuf = Buffer.from(new Uint8Array(init.body))
+    } else {
+      throw new HttpError(400, "不支持的请求体类型")
+    }
+  }
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const isHttps = currentUrl.protocol === "https:"
+    const transport = isHttps ? https : http
+    const port = currentUrl.port ? Number(currentUrl.port) : isHttps ? 443 : 80
+    const bareHost = currentUrl.hostname.replace(/^\[|\]$/g, "")
+    const reqHeaders: Record<string, string> = {}
+    baseHeaders.forEach((v, k) => {
+      reqHeaders[k] = v
+    })
+    if (!reqHeaders.host) {
+      reqHeaders.host = currentUrl.host
+    }
+    if (bodyBuf && method !== "GET" && method !== "HEAD") {
+      reqHeaders["content-length"] = String(bodyBuf.byteLength)
+    }
+
+    const res = await new Promise<{
+      status: number
+      statusText: string
+      headers: Headers
+      body: Buffer
+    }>((resolve, reject) => {
+      if (init.signal?.aborted) {
+        reject(init.signal.reason ?? new Error("Aborted"))
+        return
+      }
+      const req = transport.request(
+        {
+          protocol: currentUrl.protocol,
+          hostname: bareHost,
+          port,
+          path: `${currentUrl.pathname}${currentUrl.search}`,
+          method,
+          headers: reqHeaders,
+          agent: false,
+          lookup: safeLookup as any,
+          ...(isHttps ? { servername: net.isIP(bareHost) === 0 ? bareHost : undefined } : {}),
+        },
+        incoming => {
+          const chunks: Buffer[] = []
+          let totalBytes = 0
+          incoming.on("data", (chunk: Buffer) => {
+            totalBytes += chunk.byteLength
+            if (totalBytes > maxBodyBytes) {
+              incoming.destroy(new HttpError(502, "响应体超过大小限制"))
+              return
+            }
+            chunks.push(chunk)
+          })
+          incoming.once("error", reject)
+          incoming.once("end", () => {
+            const outHeaders = new Headers()
+            for (const [k, v] of Object.entries(incoming.headers)) {
+              if (Array.isArray(v)) {
+                for (const item of v) outHeaders.append(k, item)
+              } else if (v !== undefined) {
+                outHeaders.set(k, v)
+              }
+            }
+            resolve({
+              status: incoming.statusCode ?? 502,
+              statusText: incoming.statusMessage ?? "",
+              headers: outHeaders,
+              body: Buffer.concat(chunks),
+            })
+          })
+        },
+      )
+
+      const onAbort = () => {
+        req.destroy(
+          init.signal?.reason instanceof Error ? init.signal.reason : new Error("Aborted"),
+        )
+      }
+      if (init.signal) {
+        init.signal.addEventListener("abort", onAbort, { once: true })
+        req.once("close", () => init.signal?.removeEventListener("abort", onAbort))
+      }
+
+      req.once("error", reject)
+      if (bodyBuf && method !== "GET" && method !== "HEAD") {
+        req.write(bodyBuf)
+      }
+      req.end()
+    })
+
+    const isRedirect =
+      res.status === 301 ||
+      res.status === 302 ||
+      res.status === 303 ||
+      res.status === 307 ||
+      res.status === 308
+    if (isRedirect && redirectMode === "follow") {
+      const location = res.headers.get("location")
+      if (!location) {
+        return new Response(
+          res.status === 204 || res.status === 304 || method === "HEAD"
+            ? null
+            : new Uint8Array(res.body),
+          {
+            status: res.status,
+            statusText: res.statusText,
+            headers: res.headers,
+          },
+        )
+      }
+      if (hop >= maxRedirects) {
+        throw new HttpError(502, "重定向次数超过限制")
+      }
+      currentUrl = await assertSafeOutboundUrl(
+        new URL(location, currentUrl).toString(),
+        ["http:", "https:"],
+        { allowPrivate, resolveDns: false },
+      )
+      if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) {
+        method = "GET"
+        bodyBuf = undefined
+        baseHeaders.delete("content-length")
+        baseHeaders.delete("content-type")
+      }
+      continue
+    }
+
+    const noBody = res.status === 204 || res.status === 304 || method === "HEAD"
+    return new Response(noBody ? null : new Uint8Array(res.body), {
+      status: res.status,
+      statusText: res.statusText,
+      headers: res.headers,
+    })
+  }
+
+  throw new HttpError(502, "重定向次数超过限制")
 }
 
 import type { AuditLogEntryDto, AuthRole } from "../shared/types.js"

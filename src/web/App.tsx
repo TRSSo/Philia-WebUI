@@ -130,20 +130,26 @@ export function App() {
       ),
     [activeTab, projects],
   )
-  const navItems = useMemo(
-    () =>
-      showAiTab
-        ? [...BASE_NAV_ITEMS, { id: "ai" as NavTab, label: "AI 工作台", icon: Bot }]
-        : BASE_NAV_ITEMS,
-    [showAiTab],
-  )
-  const mobileNavItems = useMemo(
-    () =>
-      showAiTab
-        ? [...BASE_MOBILE_NAV_ITEMS, { id: "ai" as NavTab, label: "智能", icon: Bot }]
-        : BASE_MOBILE_NAV_ITEMS,
-    [showAiTab],
-  )
+  const navItems = useMemo(() => {
+    if (!isAdmin) {
+      return BASE_NAV_ITEMS.filter(
+        item => item.id === "overview" || item.id === "topology" || item.id === "plugins",
+      )
+    }
+    return showAiTab
+      ? [...BASE_NAV_ITEMS, { id: "ai" as NavTab, label: "AI 工作台", icon: Bot }]
+      : BASE_NAV_ITEMS
+  }, [isAdmin, showAiTab])
+  const mobileNavItems = useMemo(() => {
+    if (!isAdmin) {
+      return BASE_MOBILE_NAV_ITEMS.filter(
+        item => item.id === "overview" || item.id === "topology" || item.id === "plugins",
+      )
+    }
+    return showAiTab
+      ? [...BASE_MOBILE_NAV_ITEMS, { id: "ai" as NavTab, label: "智能", icon: Bot }]
+      : BASE_MOBILE_NAV_ITEMS
+  }, [isAdmin, showAiTab])
   const pushToast = useUiStore(s => s.pushToast)
   const [tokenModalOpen, setTokenModalOpen] = useState(false)
   const [settingsModalOpen, setSettingsModalOpen] = useState(false)
@@ -319,19 +325,21 @@ export function App() {
               <kbd className="hidden sm:inline text-[10px] font-mono opacity-70">⌘K</kbd>
             </Button>
 
-            <Button
-              size="sm"
-              variant={notices.length > 0 ? "warning" : "outline"}
-              onClick={() => setNoticeDrawerOpen(true)}
-            >
-              <Bell className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">通知</span>
-              {notices.length > 0 && (
-                <span className="px-1.5 py-0.2 rounded-full bg-amber-500 text-zinc-950 text-[11px] font-bold">
-                  {notices.length}
-                </span>
-              )}
-            </Button>
+            {isAdmin && (
+              <Button
+                size="sm"
+                variant={notices.length > 0 ? "warning" : "outline"}
+                onClick={() => setNoticeDrawerOpen(true)}
+              >
+                <Bell className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">通知</span>
+                {notices.length > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-amber-500 text-zinc-950 text-[11px] font-bold">
+                    {notices.length}
+                  </span>
+                )}
+              </Button>
+            )}
 
             {isAdmin && (
               <>
@@ -376,7 +384,8 @@ export function App() {
         </header>
 
         <main className="flex-1 p-4 pb-24 lg:p-6 lg:pb-6 max-w-[1440px] w-full mx-auto">
-          {activeTab === "overview" ? (
+          {activeTab === "overview" ||
+          (!isAdmin && activeTab !== "topology" && activeTab !== "plugins") ? (
             <OverviewDashboard />
           ) : (
             <Suspense
@@ -384,12 +393,12 @@ export function App() {
                 <div className="p-8 text-center text-xs text-zinc-500">正在加载视图模块...</div>
               }
             >
-              {activeTab === "config" && <ConfigWorkspace />}
+              {isAdmin && activeTab === "config" && <ConfigWorkspace />}
               {activeTab === "topology" && <TopologyView />}
-              {activeTab === "logs" && <LogConsole />}
-              {activeTab === "tty" && <TtySandbox />}
+              {isAdmin && activeTab === "logs" && <LogConsole />}
+              {isAdmin && activeTab === "tty" && <TtySandbox />}
               {activeTab === "plugins" && <PluginManagerView />}
-              {activeTab === "ai" && <AiWorkspace />}
+              {isAdmin && activeTab === "ai" && <AiWorkspace />}
             </Suspense>
           )}
         </main>

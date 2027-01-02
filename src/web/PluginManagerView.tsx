@@ -85,12 +85,14 @@ export function PluginManagerView() {
         kind: marketKind,
         q: debouncedMarketQ,
       }),
+    enabled: isAdmin,
+    retry: false,
   })
 
   const subPluginsQuery = useQuery({
     queryKey: ["subplugins", selectedRunningApp],
     queryFn: () => api.getProjectSubPlugins("app", selectedRunningApp),
-    enabled: Boolean(selectedRunningApp),
+    enabled: isAdmin && Boolean(selectedRunningApp),
     retry: false,
   })
 

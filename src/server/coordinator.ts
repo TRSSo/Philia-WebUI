@@ -51,7 +51,7 @@ import type {
   WorkspaceBackupEntryDto,
   WsServerFrame,
 } from "../shared/types.js"
-import { assertSafeOutboundUrl, HttpError } from "./auth.js"
+import { HttpError, type OutboundLookupFn, safeOutboundFetch } from "./auth.js"
 import {
   computeOverlongUdsCandidates,
   connectManagerRpc,
@@ -274,7 +274,9 @@ function parseWsOrHttpEndpoint(
       : u.protocol === "wss:" || u.protocol === "https:"
         ? 443
         : 80
-    const cleanPath = u.pathname.replace(/\/+$/, "")
+    let pathEnd = u.pathname.length
+    while (pathEnd > 0 && u.pathname.charCodeAt(pathEnd - 1) === 47) pathEnd--
+    const cleanPath = u.pathname.slice(0, pathEnd)
     const canonical = `${scheme}://${host}:${port}${cleanPath}`
     const tokens = [canonical]
     if (!cleanPath && host === "127.0.0.1") {
@@ -310,6 +312,8 @@ export class WorkspaceCoordinator {
   autoRestart: boolean
   alertWebhookUrl?: string
   pluginRegistryUrl?: string
+  readonly allowPrivateOutbound: boolean
+  readonly outboundLookupFn?: OutboundLookupFn
   readonly restartBaseDelayMs: number
   private shuttingDown = false
   lastRemoteRegistryWarning?: string
@@ -363,12 +367,16 @@ export class WorkspaceCoordinator {
       alertWebhookUrl?: string
       pluginRegistryUrl?: string
       restartBaseDelayMs?: number
+      allowPrivateOutbound?: boolean
+      outboundLookupFn?: OutboundLookupFn
     },
   ) {
     this.selfProjectKey = opts?.selfProjectKey
     this.autoRestart = Boolean(opts?.autoRestart)
     this.alertWebhookUrl = opts?.alertWebhookUrl?.trim() || undefined
     this.pluginRegistryUrl = opts?.pluginRegistryUrl?.trim() || undefined
+    this.allowPrivateOutbound = Boolean(opts?.allowPrivateOutbound)
+    this.outboundLookupFn = opts?.outboundLookupFn
     this.restartBaseDelayMs =
       typeof opts?.restartBaseDelayMs === "number" && opts.restartBaseDelayMs > 0
         ? opts.restartBaseDelayMs
@@ -436,26 +444,39 @@ export class WorkspaceCoordinator {
       const timer = setTimeout(() => controller.abort(), 5000)
       timer.unref?.()
       try {
-        await assertSafeOutboundUrl(targetUrl, ["http:", "https:"], { resolveDns: true })
+        const outboundOpts = {
+          allowPrivate: this.allowPrivateOutbound,
+          lookupFn: this.outboundLookupFn,
+        }
         if (isBark) {
-          const cleanBase = targetUrl.replace(/\/+$/, "")
+          let baseEnd = targetUrl.length
+          while (baseEnd > 0 && targetUrl.charCodeAt(baseEnd - 1) === 47) baseEnd--
+          const cleanBase = targetUrl.slice(0, baseEnd)
           const barkUrl = `${cleanBase}/${encodeURIComponent(payload.title)}/${encodeURIComponent(payload.body)}`
-          await fetch(barkUrl, { method: "GET", redirect: "manual", signal: controller.signal })
+          await safeOutboundFetch(
+            barkUrl,
+            { method: "GET", redirect: "manual", signal: controller.signal },
+            outboundOpts,
+          )
         } else {
-          await fetch(targetUrl, {
-            method: "POST",
-            redirect: "manual",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              event,
-              title: payload.title,
-              body: payload.body,
-              ...(payload.projectKey ? { projectKey: payload.projectKey } : {}),
-              ...(payload.noticeId ? { noticeId: payload.noticeId } : {}),
-              timestamp: Date.now(),
-            }),
-            signal: controller.signal,
-          })
+          await safeOutboundFetch(
+            targetUrl,
+            {
+              method: "POST",
+              redirect: "manual",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                event,
+                title: payload.title,
+                body: payload.body,
+                ...(payload.projectKey ? { projectKey: payload.projectKey } : {}),
+                ...(payload.noticeId ? { noticeId: payload.noticeId } : {}),
+                timestamp: Date.now(),
+              }),
+              signal: controller.signal,
+            },
+            outboundOpts,
+          )
         }
         return true
       } finally {
@@ -2723,14 +2744,18 @@ export class WorkspaceCoordinator {
       const timer = setTimeout(() => controller.abort(), 5000)
       timer.unref?.()
       try {
-        await assertSafeOutboundUrl(this.pluginRegistryUrl, ["http:", "https:"], {
-          resolveDns: true,
-        })
-        const res = await fetch(this.pluginRegistryUrl, {
-          redirect: "manual",
-          headers: { Accept: "application/json" },
-          signal: controller.signal,
-        })
+        const res = await safeOutboundFetch(
+          this.pluginRegistryUrl,
+          {
+            redirect: "manual",
+            headers: { Accept: "application/json" },
+            signal: controller.signal,
+          },
+          {
+            allowPrivate: this.allowPrivateOutbound,
+            lookupFn: this.outboundLookupFn,
+          },
+        )
         if (!res.ok) {
           this.lastRemoteRegistryWarning = `远程插件市场索引请求失败 (HTTP ${res.status}): ${this.pluginRegistryUrl}`
           return this.remoteMarketCache?.url === this.pluginRegistryUrl
