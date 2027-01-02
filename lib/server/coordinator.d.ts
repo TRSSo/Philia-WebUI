@@ -1,5 +1,6 @@
 import { type PhiliaOptionItem } from "../shared/schema.js";
 import type { LogFileCategoryDto, LoggerEventDto, MetricsHistoryPointDto, NoticeDto, PluginMarketCatalogItemDto, PluginSummaryDto, ProjectConfigResponseDto, ProjectKind, ProjectMetricsDto, ProjectSummaryDto, ProjectTemplateDto, SchemaBundleDto, SubPluginInfoDto, TopologyGraphDto, TtyModeConfig, TtySegmentInput, TtySimulateEventInput, TtyStateDto, TtyTargetOptionDto, WorkspaceBackupBundleDto, WsServerFrame } from "../shared/types.js";
+import { type OutboundLookupFn } from "./auth.js";
 import { type HostPhiliaModules } from "./host-bridge.js";
 export declare class WorkspaceCoordinator {
     workspaceRoot: string;
@@ -20,6 +21,8 @@ export declare class WorkspaceCoordinator {
     autoRestart: boolean;
     alertWebhookUrl?: string;
     pluginRegistryUrl?: string;
+    readonly allowPrivateOutbound: boolean;
+    readonly outboundLookupFn?: OutboundLookupFn;
     readonly restartBaseDelayMs: number;
     private shuttingDown;
     lastRemoteRegistryWarning?: string;
@@ -48,6 +51,8 @@ export declare class WorkspaceCoordinator {
         alertWebhookUrl?: string;
         pluginRegistryUrl?: string;
         restartBaseDelayMs?: number;
+        allowPrivateOutbound?: boolean;
+        outboundLookupFn?: OutboundLookupFn;
     });
     init(): Promise<void>;
     shutdown(): Promise<void>;

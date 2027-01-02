@@ -1,4 +1,4 @@
-import { AuthController } from "./auth.js";
+import { AuthController, type OutboundLookupFn } from "./auth.js";
 import { WorkspaceCoordinator } from "./coordinator.js";
 export interface StartWebUiOptions {
     workspaceRoot?: string;
@@ -16,6 +16,8 @@ export interface StartWebUiOptions {
     pluginRegistryUrl?: string;
     sessionTtlHours?: number;
     restartBaseDelayMs?: number;
+    allowPrivateOutbound?: boolean;
+    outboundLookupFn?: OutboundLookupFn;
 }
 export interface BrowserCommand {
     cmd: string;
@@ -35,5 +37,6 @@ export interface WebUiServerHandle {
     auth: AuthController;
     close(): Promise<void>;
 }
+export declare function isViewerAllowedRequest(method: string, rawPath: string): boolean;
 export declare function startWebUiServer(opts?: StartWebUiOptions): Promise<WebUiServerHandle>;
 export default startWebUiServer;

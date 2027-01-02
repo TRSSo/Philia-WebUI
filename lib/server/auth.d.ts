@@ -3,10 +3,32 @@ export declare class HttpError extends Error {
     readonly status: number;
     constructor(status: number, message: string);
 }
-export declare function isMetadataOrLinkLocalIp(rawIp: string): boolean;
-export declare function assertSafeOutboundUrl(rawUrl: string, allowedProtocols?: string[], opts?: {
+export type OutboundLookupAddress = {
+    address: string;
+    family: number;
+};
+export type OutboundLookupFn = (hostname: string, options: {
+    all: true;
+    verbatim: true;
+}) => Promise<OutboundLookupAddress[]>;
+export interface SafeOutboundOptions {
     resolveDns?: boolean;
-}): Promise<URL>;
+    allowPrivate?: boolean;
+    lookupFn?: OutboundLookupFn;
+}
+export interface SafeOutboundFetchOptions extends SafeOutboundOptions {
+    maxRedirects?: number;
+    maxBodyBytes?: number;
+}
+export declare function isMetadataOrLinkLocalIp(rawIp: string): boolean;
+export declare function isAlwaysBlockedIp(rawIp: string): boolean;
+export declare function isPrivateOrReservedIp(rawIp: string): boolean;
+export declare function assertSafeOutboundUrl(rawUrl: string, allowedProtocols?: string[], opts?: SafeOutboundOptions): Promise<URL>;
+export declare function createSafeOutboundLookup(opts?: SafeOutboundOptions): (hostname: string, options: {
+    all?: boolean;
+    family?: number;
+} | ((err: NodeJS.ErrnoException | null, address: any, family?: number) => void), callback?: (err: NodeJS.ErrnoException | null, address: any, family?: number) => void) => void;
+export declare function safeOutboundFetch(rawUrl: string, init?: RequestInit, opts?: SafeOutboundFetchOptions): Promise<Response>;
 import type { AuditLogEntryDto, AuthRole } from "../shared/types.js";
 export declare const SESSION_COOKIE_NAME = "philia_webui_sid";
 export interface WebUiServerConfig {
